@@ -46,7 +46,12 @@ import {
 	createCloseGuardedStoreAdapter,
 	createTransactionOperationTracker
 } from '../src/core/store-options.js';
-import { inheritTransactionRollbackObservation } from '../src/core/error-classification.js';
+import {
+	clearSavepointRollbackUnconfirmed,
+	inheritTransactionRollbackObservation,
+	markSavepointRollbackUnconfirmed,
+	savepointRollbackUnconfirmed
+} from '../src/core/error-classification.js';
 
 type TransactionCacheData = {
 	id: number;
@@ -6105,3 +6110,75 @@ for (const outcome of ['commit-unknown', 'abort-unknown'] as const) {
 		assert.equal(fixture.calls.length, calls);
 	});
 }
+
+test('savepointRollbackUnconfirmed tracks frozen errors and survives revoked proxies', async () => {
+	const frozenError = Object.freeze(new Error('frozen unconfirmed savepoint rollback'));
+	assert.equal(savepointRollbackUnconfirmed(frozenError), false);
+	assert.equal(markSavepointRollbackUnconfirmed(frozenError), frozenError);
+	assert.equal(savepointRollbackUnconfirmed(frozenError), true);
+	assert.equal(clearSavepointRollbackUnconfirmed(frozenError), frozenError);
+	assert.equal(savepointRollbackUnconfirmed(frozenError), false);
+
+	const nonExtensible = Object.preventExtensions({ message: 'non-extensible' });
+	markSavepointRollbackUnconfirmed(nonExtensible);
+	assert.equal(savepointRollbackUnconfirmed(nonExtensible), true);
+	clearSavepointRollbackUnconfirmed(nonExtensible);
+	assert.equal(savepointRollbackUnconfirmed(nonExtensible), false);
+
+	const revocable = Proxy.revocable(new Error('revoked savepoint error'), {});
+	revocable.revoke();
+	assert.equal(savepointRollbackUnconfirmed(revocable.proxy), false);
+	assert.equal(markSavepointRollbackUnconfirmed(revocable.proxy), revocable.proxy);
+	assert.equal(savepointRollbackUnconfirmed(revocable.proxy), true);
+	assert.equal(clearSavepointRollbackUnconfirmed(revocable.proxy), revocable.proxy);
+	assert.equal(savepointRollbackUnconfirmed(revocable.proxy), false);
+
+	const hostileProxy = new Proxy(
+		{},
+		{
+			getOwnPropertyDescriptor() {
+				throw new Error('hostile descriptor trap');
+			},
+			defineProperty() {
+				throw new Error('hostile define trap');
+			}
+		}
+	);
+	assert.equal(savepointRollbackUnconfirmed(hostileProxy), false);
+	assert.equal(markSavepointRollbackUnconfirmed(hostileProxy), hostileProxy);
+	assert.equal(savepointRollbackUnconfirmed(hostileProxy), true);
+	assert.equal(clearSavepointRollbackUnconfirmed(hostileProxy), hostileProxy);
+	assert.equal(savepointRollbackUnconfirmed(hostileProxy), false);
+
+	const store = new MemoryStoreAdapter();
+	const context = createActiveTs({ stores: { default: store } });
+	const events: string[] = [];
+	const thrownRevocable = Proxy.revocable(new Error('revoked callback failure'), {});
+	thrownRevocable.revoke();
+
+	await context.transaction(async (tx) => {
+		const TxRecord = TransactionNoCacheRecord.use(tx) as unknown as typeof TransactionNoCacheRecord;
+		let caught: unknown;
+		try {
+			await tx.transaction(
+				async (child) => {
+					await child.afterRollback(() => {
+						events.push('child-afterRollback');
+					});
+					await TransactionNoCacheRecord.use(child).create({ id: 9101, value: 'rolled-back' });
+					throw thrownRevocable.proxy;
+				},
+				{ join: 'savepoint' }
+			);
+			assert.fail('expected savepoint to reject with revoked proxy');
+		} catch (error) {
+			caught = error;
+		}
+		assert.equal(caught, thrownRevocable.proxy);
+		await TxRecord.create({ id: 9102, value: 'committed' });
+	});
+
+	assert.deepEqual(events, ['child-afterRollback']);
+	assert.deepEqual(store.dump('transaction_no_cache_record'), [{ id: 9102, value: 'committed' }]);
+});
+

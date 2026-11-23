@@ -1,11 +1,17 @@
-import { WEAKMAP_DELETE, WEAKMAP_GET, WEAKMAP_SET } from './collection-intrinsics.js';
+import {
+	WEAKMAP_DELETE,
+	WEAKMAP_GET,
+	WEAKMAP_SET,
+	WEAKSET_ADD,
+	WEAKSET_DELETE,
+	WEAKSET_HAS
+} from './collection-intrinsics.js';
 
 const ACTIVE_TS_TRANSACTION_ROLLBACK_SKIPPED = Symbol('active-ts.transaction-rollback-skipped');
 const ACTIVE_TS_SAVEPOINT_ROLLBACK_UNCONFIRMED = Symbol('active-ts.savepoint-rollback-unconfirmed');
 const TRANSACTION_ROLLBACK_SKIPPED_ERRORS = new WeakSet<object>();
+const SAVEPOINT_ROLLBACK_UNCONFIRMED_ERRORS = new WeakSet<object>();
 const TRANSACTION_ROLLBACK_OBSERVATIONS = new WeakMap<object, { confirmed: boolean }>();
-const WEAKSET_ADD = WeakSet.prototype.add;
-const WEAKSET_HAS = WeakSet.prototype.has;
 
 export function ownErrorValue(error: unknown, key: string) {
 	if (!error || typeof error !== 'object' || Array.isArray(error)) return undefined;
@@ -75,13 +81,18 @@ export function confirmTransactionRollback(callback: object) {
 export function markSavepointRollbackUnconfirmed<T>(error: T): T {
 	if (error && (typeof error === 'object' || typeof error === 'function')) {
 		try {
+			WEAKSET_ADD.call(SAVEPOINT_ROLLBACK_UNCONFIRMED_ERRORS, error as object);
+		} catch {
+			// Preserve the original savepoint failure if WeakSet tracking fails.
+		}
+		try {
 			Object.defineProperty(error, ACTIVE_TS_SAVEPOINT_ROLLBACK_UNCONFIRMED, {
 				value: true,
 				enumerable: false,
 				configurable: true
 			});
 		} catch {
-			// Keep the original savepoint failure authoritative even for non-extensible errors.
+			// The module-local WeakSet keeps frozen errors fail-closed without replacing them.
 		}
 	}
 	return error;
@@ -89,12 +100,26 @@ export function markSavepointRollbackUnconfirmed<T>(error: T): T {
 
 export function savepointRollbackUnconfirmed(error: unknown): boolean {
 	if (!error || (typeof error !== 'object' && typeof error !== 'function')) return false;
-	const descriptor = Object.getOwnPropertyDescriptor(error, ACTIVE_TS_SAVEPOINT_ROLLBACK_UNCONFIRMED);
-	return descriptor !== undefined && 'value' in descriptor && descriptor.value === true;
+	try {
+		if (WEAKSET_HAS.call(SAVEPOINT_ROLLBACK_UNCONFIRMED_ERRORS, error as object)) return true;
+	} catch {
+		// Fall through to own-property inspection if WeakSet lookup fails.
+	}
+	try {
+		const descriptor = Object.getOwnPropertyDescriptor(error, ACTIVE_TS_SAVEPOINT_ROLLBACK_UNCONFIRMED);
+		return descriptor !== undefined && 'value' in descriptor && descriptor.value === true;
+	} catch {
+		return false;
+	}
 }
 
 export function clearSavepointRollbackUnconfirmed<T>(error: T): T {
 	if (error && (typeof error === 'object' || typeof error === 'function')) {
+		try {
+			WEAKSET_DELETE.call(SAVEPOINT_ROLLBACK_UNCONFIRMED_ERRORS, error as object);
+		} catch {
+			// Preserve the original error when rollback classification cannot be updated.
+		}
 		try {
 			const descriptor = Object.getOwnPropertyDescriptor(error, ACTIVE_TS_SAVEPOINT_ROLLBACK_UNCONFIRMED);
 			if (descriptor && 'value' in descriptor && descriptor.value === true) {
