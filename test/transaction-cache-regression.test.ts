@@ -6182,3 +6182,84 @@ test('savepointRollbackUnconfirmed tracks frozen errors and survives revoked pro
 	assert.deepEqual(store.dump('transaction_no_cache_record'), [{ id: 9102, value: 'committed' }]);
 });
 
+test('unconfirmed savepoint rollbacks preserve commit cache invalidation tasks without leaking other commit hooks', async () => {
+	const frozenFailure = Object.freeze(new Error('frozen unconfirmed savepoint rollback'));
+	const events: string[] = [];
+	const { backing, store } = createMalformedMemorySavepointStore(
+		'frozen-unconfirmed-savepoint-commit-memory',
+		(tx) => async <T>(outerCallback: (child: StoreAdapter) => Promise<T>) =>
+			await tx.savepoint!(async (outerTx) =>
+				await outerCallback({
+					...outerTx,
+					capabilities: { ...(outerTx.capabilities ?? {}), transaction: false, savepoint: true },
+					savepoint: async <U>(innerCallback: (grandchild: StoreAdapter) => Promise<U>) => {
+						try {
+							return await innerCallback(outerTx);
+						} catch {
+							throw markSavepointRollbackUnconfirmed(frozenFailure);
+						}
+					}
+				})
+			)
+	);
+	const cache = new MemoryCacheAdapter();
+	const outbox = new MemoryOutboxAdapter();
+	const context = createActiveTs({
+		stores: { default: store },
+		caches: { default: cache },
+		plugins: [createOutboxPlugin({ outbox, includeData: true })]
+	});
+	const Record = TransactionCacheRecord.use(context) as unknown as typeof TransactionCacheRecord;
+	await backing.seed('transaction_cache_record', [
+		{ id: 9201, value: 'before-1' },
+		{ id: 9202, value: 'before-2' },
+		{ id: 9203, value: 'before-3' }
+	]);
+	for (const id of [9201, 9202, 9203]) await Record.find(id).load();
+	assert.equal(Object.keys(cache.snapshot()).length, 3);
+
+	await context.transaction(async (tx) => {
+		await tx.transaction(
+			async (outer) => {
+				await assert.rejects(
+					() =>
+						outer.transaction(
+							async (inner) => {
+								await inner.afterCommit(() => {
+									events.push('inner-afterCommit');
+								});
+								await inner.afterCommitInternal(() => {
+									events.push('inner-afterCommitInternal');
+								});
+								await inner.afterRollback(() => {
+									events.push('inner-afterRollback');
+								});
+								await TransactionCacheRecord.use(inner).update(9201, { value: 'inner-1' });
+								await TransactionCacheRecord.use(inner).update(9202, { value: 'inner-2' });
+								throw new Error('trigger unconfirmed savepoint rollback');
+							},
+							{ join: 'savepoint' }
+						),
+					(error: unknown) => error === frozenFailure
+				);
+				// Updating the same key after an unconfirmed savepoint rollback must not drop its commit invalidation.
+				await TransactionCacheRecord.use(outer).update(9201, { value: 'outer-1' });
+			},
+			{ join: 'savepoint' }
+		);
+	});
+
+	assert.deepEqual(events, []);
+	assert.equal(cache.stats.deleteMany, 2);
+	assert.deepEqual(Object.keys(cache.snapshot()), ['transaction_cache_record:number:9203']);
+	assert.equal((await Record.find(9201).load())?.data.value, 'outer-1');
+	assert.equal((await Record.find(9202).load())?.data.value, 'inner-2');
+	assert.equal((await Record.find(9203).load())?.data.value, 'before-3');
+	// Only the outer update's outbox event should be published; failed inner savepoint commit hooks must not leak.
+	const outboxRecords = await outbox.list();
+	assert.deepEqual(
+		outboxRecords.map((entry) => [entry.modelId, entry.data?.value]),
+		[[9201, 'outer-1']]
+	);
+});
+

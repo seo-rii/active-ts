@@ -2937,11 +2937,14 @@ export class ActiveContext {
 								SET_FOR_EACH.call(state.modelInstances, (value: object) => {
 									SET_ADD.call(parentState.modelInstances, value);
 								});
-								// Preserve uncertain writes for root-outcome cache cleanup, without commit tasks.
+								// Preserve uncertain writes for both root-outcome cache cleanup and commit invalidation,
+								// without propagating non-invalidation commit tasks.
 								MAP_FOR_EACH.call(
 									state.cacheInvalidations,
 									(invalidation: { meta: ResolvedModelMeta; id: EntityId; task: DeferredTask }, key: string) => {
-										if (!mapHas(parentState.cacheInvalidations, key)) mapSet(parentState.cacheInvalidations, key, invalidation);
+										if (mapHas(parentState.cacheInvalidations, key)) return;
+										mapSet(parentState.cacheInvalidations, key, invalidation);
+										parentState.internalAfterCommit.push(invalidation.task);
 									}
 								);
 								SET_FOR_EACH.call(state.dirtyCacheKeys, (key: string) => {
