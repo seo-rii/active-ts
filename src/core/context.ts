@@ -73,6 +73,7 @@ import {
 	CONTEXT_BOUND_SEARCH_DATASTORE_NAMESPACE,
 	CONTEXT_BOUND_SEARCH_DATASTORE_SCOPE,
 	datastoreSearchHitDocumentIdentityOrForced,
+	markNativeSearchAdapter,
 	markSearchAdapterSource,
 	markSearchDocumentIdentity,
 	nativeSearchSourceStore,
@@ -4952,7 +4953,9 @@ function createTransactionScopedCacheAdapter(adapter: CacheAdapter, routeName: s
 }
 
 function createTransactionScopedSearchAdapter(adapter: SearchAdapter, routeName: string): SearchAdapter {
-	const allowSearch = nativeSearchSourceStore(adapter) !== undefined || isUnboundTransactionNativeSearchAdapter(adapter);
+	const nativeSourceStore = nativeSearchSourceStore(adapter);
+	const unboundNative = isUnboundTransactionNativeSearchAdapter(adapter);
+	const allowSearch = nativeSourceStore !== undefined || unboundNative;
 	const nativeStoreRoute = transactionNativeSearchStoreRoute(adapter);
 	const rejectSearchRead = async () => {
 		throw new ActiveTsConfigurationError(
@@ -5016,6 +5019,27 @@ function createTransactionScopedSearchAdapter(adapter: SearchAdapter, routeName:
 		enumerable: false,
 		configurable: false
 	});
+	markSearchAdapterSource(scopedSearch, adapter);
+	if (nativeStoreRoute !== undefined) {
+		markTransactionNativeSearchStoreRoute(scopedSearch, nativeStoreRoute);
+	}
+	if (unboundNative) {
+		defineDataProperty(scopedSearch, UNBOUND_TRANSACTION_NATIVE_SEARCH_ADAPTER, true, {
+			enumerable: false,
+			configurable: false
+		});
+	}
+	if (nativeSourceStore !== undefined) {
+		markNativeSearchAdapter(scopedSearch, nativeSourceStore, (store) => {
+			const rebound = rebindNativeSearchAdapter(adapter, store);
+			if (!rebound) {
+				throw new ActiveTsConfigurationError(
+					`Search adapter "${routeName}" cannot be rebound for transaction-scoped native search.`
+				);
+			}
+			return rebound;
+		});
+	}
 	return scopedSearch;
 }
 

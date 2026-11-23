@@ -6263,3 +6263,134 @@ test('unconfirmed savepoint rollbacks preserve commit cache invalidation tasks w
 	);
 });
 
+test('native search adapters rebind cleanly inside savepoints and nested savepoints', async () => {
+	const store = new MemoryStoreAdapter();
+	const context = createActiveTs({
+		stores: { default: store },
+		search: { native: createNativeSearchAdapter(store) },
+		defaultSearch: 'native'
+	});
+	const Record = TransactionNativeSearchRecord.use(context) as unknown as typeof TransactionNativeSearchRecord;
+	const retainedSearch = context.searchAdapter('native');
+	await Record.create({ id: 9301, value: 'root needle' });
+
+	await context.transaction(async (tx) => {
+		const TxRecord = TransactionNativeSearchRecord.use(tx) as unknown as typeof TransactionNativeSearchRecord;
+		await TxRecord.create({ id: 9302, value: 'tx needle' });
+
+		await assert.rejects(
+			() =>
+				tx.transaction(
+					async (sp) => {
+						const SpRecord = TransactionNativeSearchRecord.use(sp) as unknown as typeof TransactionNativeSearchRecord;
+						await SpRecord.create({ id: 9303, value: 'savepoint needle' });
+
+						const spResult = await SpRecord.search('needle').load();
+						assert.deepEqual(spResult.list.map((item) => item.data.id).sort(), [9301, 9302, 9303]);
+						const retainedResult = await retainedSearch.search(
+							sp.meta(TransactionNativeSearchRecord),
+							'needle',
+							{}
+						);
+						assert.deepEqual(retainedResult.list.map((item: any) => item.id).sort(), [9301, 9302, 9303]);
+						const scopedAdapterResult = await sp.searchAdapter('native').search(
+							sp.meta(TransactionNativeSearchRecord),
+							'needle',
+							{}
+						);
+						assert.deepEqual(scopedAdapterResult.list.map((item: any) => item.id).sort(), [9301, 9302, 9303]);
+
+						await assert.rejects(
+							() =>
+								sp.transaction(
+									async (nested) => {
+										const NestedRecord = TransactionNativeSearchRecord.use(
+											nested
+										) as unknown as typeof TransactionNativeSearchRecord;
+										await NestedRecord.create({ id: 9304, value: 'nested needle' });
+										const nestedResult = await NestedRecord.search('needle').load();
+										assert.deepEqual(
+											nestedResult.list.map((item) => item.data.id).sort(),
+											[9301, 9302, 9303, 9304]
+										);
+										throw new Error('rollback nested savepoint');
+									},
+									{ join: 'savepoint' }
+								),
+							/rollback nested savepoint/
+						);
+
+						const afterNestedResult = await SpRecord.search('needle').load();
+						assert.deepEqual(afterNestedResult.list.map((item) => item.data.id).sort(), [9301, 9302, 9303]);
+						throw new Error('rollback outer savepoint');
+					},
+					{ join: 'savepoint' }
+				),
+			/rollback outer savepoint/
+		);
+
+		const afterSpResult = await TxRecord.search('needle').load();
+		assert.deepEqual(afterSpResult.list.map((item) => item.data.id).sort(), [9301, 9302]);
+		assert.equal(store.stats.query, 0);
+	});
+
+	assert.deepEqual(
+		(await Record.search('needle').load()).list.map((item) => item.data.id).sort(),
+		[9301, 9302]
+	);
+});
+
+test('native search middleware and routing guards are preserved inside savepoints', async () => {
+	const store = new MemoryStoreAdapter();
+	let middlewareSearchCalls = 0;
+	const wrappedNative = createSearchMiddlewareAdapter(createNativeSearchAdapter(store), [
+		async (operation, next) => {
+			if (operation.operation === 'search') middlewareSearchCalls++;
+			return await next();
+		}
+	]);
+	const replica = new MemoryStoreAdapter();
+	const externalStore = new MemoryStoreAdapter();
+	const memorySearch = new MemorySearchAdapter();
+	const context = createActiveTs({
+		stores: { default: store, replica },
+		search: {
+			native: wrappedNative,
+			replicaNative: createNativeSearchAdapter(replica),
+			externalNative: createNativeSearchAdapter(externalStore),
+			memory: memorySearch
+		},
+		defaultSearch: 'native'
+	});
+
+	await context.transaction(async (tx) => {
+		await tx.transaction(
+			async (sp) => {
+				const SpRecord = TransactionNativeSearchRecord.use(sp) as unknown as typeof TransactionNativeSearchRecord;
+				await SpRecord.create({ id: 9311, value: 'middleware savepoint needle' });
+				const result = await SpRecord.search('needle').load();
+				assert.deepEqual(result.list.map((item) => item.data.id), [9311]);
+				assert.equal(middlewareSearchCalls, 1);
+				assert.equal(store.stats.query, 0);
+
+				await assert.rejects(
+					() => sp.searchAdapter('replicaNative').search(sp.meta(TransactionNativeSearchRecord), 'needle', {}),
+					/Cannot route transaction native searches for store "default" to store "replica"/
+				);
+				assert.equal(replica.stats.query, 0);
+
+				await assert.rejects(
+					() => sp.searchAdapter('externalNative').search(sp.meta(TransactionNativeSearchRecord), 'needle', {}),
+					/not registered in this transaction context/
+				);
+				assert.equal(externalStore.stats.query, 0);
+
+				await assert.rejects(
+					() => sp.searchAdapter('memory').search(sp.meta(TransactionMemorySearchRecord), 'needle', {}),
+					/Search adapter "memory" cannot be read inside a transaction/
+				);
+			},
+			{ join: 'savepoint' }
+		);
+	});
+});
