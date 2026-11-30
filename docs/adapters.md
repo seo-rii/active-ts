@@ -548,14 +548,50 @@ const nextPage = firstPage.more && firstPage.cursor
 
 active-ts wraps the SDK cursor in a versioned Datastore envelope; treat it as
 opaque and pass it back unchanged. A page that reports more results without an
-advancing SDK `endCursor` fails instead of returning a looping cursor. Cursor
-pagination is intentionally rejected for query scan fallback and buffered
-transaction queries because those paths merge or reorder rows outside one SDK
-query. The envelope's SHA-256 query fingerprint binds accidental reuse to the
+advancing SDK `endCursor` fails instead of returning a looping cursor. The
+envelope's SHA-256 query fingerprint binds accidental reuse to the
 resolved project, database, namespace, model, query, read policy, key
 encoding, and `typedNumbers: 'double'` encoding. It is a consistency check, not a keyed MAC or an authorization
 mechanism; do not treat cursor contents as authenticated application input.
 Native query callbacks remain responsible for their own cursor format.
+
+Queries that filter and sort in process, which are the portable candidate path
+and query scan fallback described under
+[aggregate optimization](#aggregate-optimization), page through the same
+`limit()`/`cursor()` API with a keyset cursor of their own. No single SDK
+cursor can mark a page boundary there, because the rows are filtered and
+reordered after they are read. The cursor instead holds the sort values and id
+of the last row of the page, in a separate versioned envelope, and the next
+call continues after that position in the plan's order (its sort plus the id
+tie-breaker). Rows that tie on every sort field and the id, which only happens
+when one id exists under several ancestors, are neither repeated nor skipped.
+
+- Cost: every page reads all candidate entities again, or the whole kind for
+  scan fallback, then filters and sorts them before it returns `limit` rows.
+  Paging a result of N rows in pages of P therefore reads the candidates about
+  N / P times. The cursor bounds the rows returned, not the work per page.
+- Consistency: each page is a separate read. Without a read time, a row
+  created, deleted or re-sorted between two pages can be missing from the
+  pages or, when its sort value moved past the position, appear twice. Rows
+  that did not change are neither repeated nor skipped, because the position
+  is a sort key and not a row count. The one exception is a set of rows that
+  tie on every sort field and the id: they are told apart by how many were
+  returned, so deleting an already returned one skips another of that set.
+  Pass the same `readAt()` value on every page to page one snapshot; a cursor
+  issued at one read time is rejected at another.
+- Binding: the fingerprint covers what the native one does, plus the path
+  that issued the cursor and the position it carries. A cursor from another
+  query, sort, projection, read policy, namespace, ancestor, key encoding or
+  `typedNumbers` setting, an SDK cursor envelope, and an edited cursor all fail
+  with the same `Invalid Datastore continuation cursor` configuration error as
+  an invalid SDK cursor envelope, before any backend read. As above, this is a
+  consistency check and not an authorization mechanism.
+- Limits: a cursor is at most 4,096 characters. When the last row's sort
+  values do not fit, or one of them is not a sortable scalar, the page reports
+  `more: true` without a cursor; sort such results by a shorter scalar field.
+  A scan fallback that could not read the whole kind also reports
+  `more: true` without a cursor. Transaction queries, which merge buffered
+  writes into the result, still neither return nor accept cursors.
 
 Existing page-number routes can use the portable `offset()` API during a
 migration:
@@ -575,7 +611,9 @@ queries. Buffered transaction reads instead apply offsets after buffered
 creates, updates, and deletes are merged so page boundaries reflect the
 transaction view. Offset pagination is compatibility-oriented: Datastore still
 processes skipped entities, so use continuation cursors for deep pages and batch
-jobs. `offset()` and `cursor()` are mutually exclusive.
+jobs. `offset()` and `cursor()` are mutually exclusive on every query path: a
+plan with both is rejected before any read. An offset on the first page is
+fine; its cursor continues after the last row that page returned.
 
 Datastore point-in-time and explicit-consistency reads are available without a
 native callback. `readAt()` accepts an epoch-millisecond number or `Date`, while
@@ -1651,9 +1689,10 @@ every integer below every double, so a candidate's numeric range bounds are
 widened to cover both representations before the exact portable comparison. Untyped `!=` and
 `isNotNull`, and every `isNull`, can require a whole-kind scan because a native
 filter may omit portable matches; these paths require
-`allowQueryScanFallback: true`. All portable post-filter paths reject
-continuation cursors because one SDK cursor cannot represent the resulting
-page boundary. Declare truly scalar fields with `fieldType()` to enable direct
+`allowQueryScanFallback: true`. Both in-process paths page with their own
+keyset continuation cursors, and each page reads the candidates again; the
+Datastore cursor notes under [Store Adapters](#store-adapters) give the cost,
+consistency and limits. Declare truly scalar fields with `fieldType()` to enable direct
 native filtering where its semantics are equivalent. Leave full-scan fallback
 disabled in production unless a bounded scan is intentionally acceptable.
 
@@ -1669,8 +1708,8 @@ Datastore and Firestore compare strings in native queries by code point, not
 in JavaScript's UTF-16 order (`utf16StringOrder: false`). On Datastore, sorts,
 range filters, typed `min`/`max` lookups, and continuation cursors on
 `fieldType(path, 'string')` fields run natively in that order. A query that
-also has an untyped filter takes the portable candidate path and sorts in
-process in UTF-16 order, but a typed string range filter in it still selects
+also has an untyped filter takes the portable candidate path and sorts and
+pages in process in UTF-16 order, but a typed string range filter in it still selects
 candidates natively, so the result keeps only rows that match in both orders:
 `label < '\uE000'` omits `'\u{10000}'`. Query scan fallback and aggregate scan
 fallback compare in process. On Firestore every portable sort and range filter,
