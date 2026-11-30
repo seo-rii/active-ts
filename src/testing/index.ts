@@ -44,5 +44,8 @@ export {
 	createStoreParityFixture,
 	runStoreAdapterDifferentialContract,
 	type StoreParityFixture,
-	type StoreAdapterDifferentialOptions
+	type StoreParityDivergence,
+	type StoreAdapterDifferentialOptions,
+	type StoreAdapterDifferentialReport,
+	type StoreAdapterDifferentialResult
 } from './store-parity.js';

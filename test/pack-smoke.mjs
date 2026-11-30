@@ -360,7 +360,10 @@ import {
 	type SearchAdapterContractOptions,
 	type StoreAdapterContractOptions,
 	type StoreAdapterDifferentialOptions,
+	type StoreAdapterDifferentialReport,
+	type StoreAdapterDifferentialResult,
 	type StoreContractModel,
+	type StoreParityDivergence,
 	type StoreParityFixture,
 	type TestContextOptions,
 	withTestContext
@@ -512,6 +515,15 @@ const storeParityOptions: StoreAdapterDifferentialOptions = {
 };
 const storeParityAggregateRequires: Array<keyof NonNullable<StoreAdapter['capabilities']>> =
 	storeParityFixture.aggregates[0].requires;
+const storeParityResult = (store: StoreAdapter): Promise<StoreAdapterDifferentialResult> =>
+	differentialContract(store, storeParityOptions);
+const storeParityReport = (store: StoreAdapter): Promise<StoreAdapterDifferentialReport> =>
+	differentialContract(store, {
+		...storeParityOptions,
+		divergences: 'collect',
+		candidateAggregateMeta: async () => ({ snapshot: 1 })
+	});
+const storeParityDivergenceCause = (entry: StoreParityDivergence): unknown => [entry.name, entry.error.cause];
 const memoryUtf16StringOrder: boolean | undefined = new MemoryStoreAdapter().capabilities.utf16StringOrder;
 const cacheContract: typeof runCacheAdapterContract = runCacheAdapterContract;
 const searchContract: typeof runSearchAdapterContract = runSearchAdapterContract;

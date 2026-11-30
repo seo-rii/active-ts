@@ -511,3 +511,53 @@ with a native-only query body against the service container.
 import { runStoreAdapterDifferentialContract } from 'active-ts/testing';
 await runStoreAdapterDifferentialContract(sqliteStore, { seed: 17 });
 ```
+
+The order of a query without `orderBy()` is not part of the portable contract.
+[Concepts](concepts.md) asks for an explicit `orderBy()` whenever page
+boundaries must be repeatable; PostgreSQL, MongoDB, Firestore and Datastore's
+native path send no order for such a query, and the Google backends then
+return rows in key order, where `number:11` sorts before `number:2`. The
+differential contract therefore compares a query that has no sort, limit or
+offset as a set of rows: the same rows, `count` and `more`, in any order. A
+sorted query, and any query with a limit or an offset, is compared in order.
+
+By default the contract rejects at the first failing case. With
+`divergences: 'collect'` it runs every case and also returns the failing ones
+as `divergences`. Each entry has the case `name` and an `error` that names the
+seed and case and carries the failure as its `cause`. Fixture setup and
+cleanup failures still reject. `candidateAggregateMeta` is called once, after
+the fixture rows are written, and its result is merged into the candidate's
+aggregate plans. The Datastore adapter needs it: the fixture's average cases
+combine `avg` with `count`, which Datastore answers with a scan that requires
+one read time.
+
+```ts doc-test=fragment
+const report = await runStoreAdapterDifferentialContract(datastoreStore, {
+	seed: 17,
+	divergences: 'collect',
+	candidateAggregateMeta: () => datastoreReadOptions({ readTime }).meta
+});
+for (const { name, error } of report.divergences) console.error(name, error.cause);
+```
+
+The backend smoke uses this as a regression gate for the Google adapters.
+[`store-parity-gate.mjs`](../test/integration/store-parity-gate.mjs) runs the
+contract in collect mode for seeds 17 and 29 against the Datastore adapter on
+both Datastore emulators (with `allowQueryScanFallback`,
+`allowAggregateScanFallback` and a read time for the aggregate cases) and
+against the Firestore adapter (with `allowAggregateScanFallback`). The
+diverging cases must be exactly the known list below, and each must fail with
+the rejection its entry names. A new divergence fails the step, and so does a
+listed case that passes or that fails in another way, such as a wrong result,
+so an entry is removed together with the fix for it. Every other case must
+have run or been skipped for a capability one of the two stores does not
+declare: `utf16StringOrder` on both adapters and `missingFieldNulls` on
+Firestore. The cursor cases run for each store that declares cursors. The gate
+runs against the emulators only: its queries combine an equality with a range
+or a sort on a disposable kind, which a real backend serves only with
+composite indexes, so the opt-in real GCP smoke skips it and says so.
+
+| Adapter | Known divergence | Reason |
+| --- | --- | --- |
+| Datastore | none | |
+| Firestore | `mixed-asc-page`, `mixed-desc-page` | Firestore rejects `orderBy()` on a field without `fieldType()` metadata, because the backend omits documents that lack the ordered field. The fixture's `mixed` field holds several types, so it cannot be declared. Datastore passes the same cases: their untyped `group` filter takes its portable candidate path, which sorts in process. |

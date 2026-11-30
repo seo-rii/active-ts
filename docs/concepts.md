@@ -298,7 +298,8 @@ await Account.query()
 The common DSL validates field paths, limits, and offsets before reaching adapters.
 `offset()` accepts a non-negative safe integer and is supported by every built-in
 store adapter. Apply an explicit `orderBy()` whenever page boundaries must be
-repeatable. Offset pagination cannot be combined with `cursor()` pagination.
+repeatable: a query without one returns its rows in a backend-specific order,
+which is not part of the portable contract. Offset pagination cannot be combined with `cursor()` pagination.
 Prefer cursors for long scans and deep pages: offset-backed stores still have to
 scan or account for skipped rows, and Datastore and Firestore can bill those
 skipped document reads.
