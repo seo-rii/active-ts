@@ -664,13 +664,18 @@ if (targets.has('datastore')) {
 		otherNamespaceAdapter: await namespaceStoreFactory.forNamespace(`active_ts_${randomUUID().replace(/-/g, '')}`),
 		nextReadTime: nextDatastoreReadTime
 	});
-	// The fixture's average cases aggregate two specs, which this adapter scans
-	// at one read time. It is taken after the fixture rows are written.
-	await runStoreParityGate({
-		target: 'datastore',
-		adapter,
-		candidateAggregateMeta: async () => datastoreReadOptions({ readTime: await nextDatastoreReadTime() }).meta
-	});
+	// The gate's queries combine an equality with a range or a sort on a
+	// disposable kind, which a real backend only serves with composite indexes,
+	// so the opt-in real GCP smoke leaves it out.
+	if (process.env.DATASTORE_EMULATOR_HOST) {
+		// The fixture's average cases aggregate two specs, which this adapter scans
+		// at one read time. It is taken after the fixture rows are written.
+		await runStoreParityGate({
+			target: 'datastore',
+			adapter,
+			candidateAggregateMeta: async () => datastoreReadOptions({ readTime: await nextDatastoreReadTime() }).meta
+		});
+	} else console.log('Datastore differential contract gate skipped: it runs against the emulator only.');
 	const nativeModelName = `integration_datastore_native_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
 	const nativeKeyModelName = `integration_datastore_native_key_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
 	const aggregateModelName = `integration_datastore_aggregate_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
@@ -1790,7 +1795,9 @@ if (targets.has('firestore')) {
 				assertNativeAlphaProbeResult(result.list);
 			}
 		});
-		await runStoreParityGate({ target: 'firestore', adapter });
+		// Emulator only, for the same reason as the Datastore gate.
+		if (process.env.FIRESTORE_EMULATOR_HOST) await runStoreParityGate({ target: 'firestore', adapter });
+		else console.log('Firestore differential contract gate skipped: it runs against the emulator only.');
 		const nativeModelName = `integration_firestore_native_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
 		const aggregateModelName = `integration_firestore_aggregate_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
 		const bulkModelName = `integration_firestore_bulk_${randomUUID().replace(/-/g, '').slice(0, 12)}`;

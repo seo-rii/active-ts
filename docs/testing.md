@@ -552,7 +552,10 @@ listed case that passes or that fails in another way, such as a wrong result,
 so an entry is removed together with the fix for it. Every other case must
 have run or been skipped for a capability one of the two stores does not
 declare: `utf16StringOrder` on both adapters and `missingFieldNulls` on
-Firestore. The cursor cases run for each store that declares cursors.
+Firestore. The cursor cases run for each store that declares cursors. The gate
+runs against the emulators only: its queries combine an equality with a range
+or a sort on a disposable kind, which a real backend serves only with
+composite indexes, so the opt-in real GCP smoke skips it and says so.
 
 | Adapter | Known divergence | Reason |
 | --- | --- | --- |
