@@ -477,8 +477,9 @@ ignores it returns integers as plain numbers, which the helper would write back
 as doubles. The repaired ID field takes the replacement ID in the SDK's
 encoding, so a number ID is stored as an integer. Other SDK conversions still
 apply: a geo point decodes to a plain object and is written back as an embedded
-entity, and a timestamp decodes to a `Date`, which drops digits below a
-millisecond. Migrate kinds with such values separately.
+entity, a timestamp decodes to a `Date`, which drops digits below a
+millisecond, an embedded entity loses its key, and a value loses its `meaning`.
+Migrate kinds with such values separately.
 
 If a later operation fails after earlier per-row
 transactions committed, the helper throws `ActiveTsCommittedTransactionError`;
@@ -675,14 +676,170 @@ Enabling the option on a populated kind is a data migration. A double operand
 does not match an integer-encoded entity: after the switch, `price = 10` no
 longer finds an entity stored with the integer `10`, and range filters, sorts,
 and extrema still place such entities below every double. Rewrite every
-existing entity of each affected kind through an adapter with
-`typedNumbers: 'double'` before routing reads to it, for example by reading each
-row and writing it back with `update()` or `bulk.upsertMany()`, and keep every
-writer on the same setting. The ID repair helpers keep each stored number's
-type, so a repair neither migrates a row nor undoes its migration. The one
-exception is the ID field a repair rewrites: a number ID is stored as an
-integer, so if the model declares `fieldType()` with `'number'` on its ID
-field, rewrite the rows a repair gives a number ID.
+existing entity of each affected kind with `migrateDatastoreTypedNumbers()`,
+described below, before routing reads to an adapter with
+`typedNumbers: 'double'`, and keep every writer on the same setting. The ID
+repair helpers keep each stored number's type, so a repair neither migrates a
+row nor undoes its migration. The one exception is the ID field a repair
+rewrites: a number ID is stored as an integer, so if the model declares
+`fieldType()` with `'number'` on its ID field, run the migration again after a
+repair gives rows a number ID.
+
+`migrateDatastoreTypedNumbers()` rewrites the entities of one model's kind so
+that every number at a `fieldType(path, 'number')` path is stored as a double.
+Like the ID helpers it works on the raw SDK client, outside the adapter. It has
+a read-only `dry-run` mode and an `apply` mode, and both return the same
+report. The procedure is a dry run, the apply calls, a verifying dry run, and
+only then the switch to `typedNumbers: 'double'`:
+
+```ts doc-test=fragment
+import { Datastore } from '@google-cloud/datastore';
+import {
+	migrateDatastoreTypedNumbers,
+	type DatastoreTypedNumberMigrationSkip
+} from 'active-ts/adapters/store/datastore';
+
+const client = new Datastore({ projectId: process.env.GOOGLE_CLOUD_PROJECT });
+const model = context.meta(Product);
+const namespace = process.env.DATASTORE_NAMESPACE;
+
+// 1. Dry run: scan the kind and report, without writing.
+const skips: DatastoreTypedNumberMigrationSkip[] = [];
+const plan = await migrateDatastoreTypedNumbers({
+	client,
+	model,
+	namespace,
+	mode: 'dry-run',
+	onSkip: (skip) => {
+		skips.push(skip);
+	}
+});
+console.log(plan.scanned, plan.needsMigration, plan.alreadyMigrated, plan.skipped, skips);
+
+// 2. Apply in bounded calls. Store report.cursor to resume after a stop.
+let cursor: string | undefined;
+do {
+	const report = await migrateDatastoreTypedNumbers({
+		client,
+		model,
+		namespace,
+		mode: 'apply',
+		limit: 5000,
+		cursor
+	});
+	console.log(report.migrated, report.skipped);
+	cursor = report.cursor;
+} while (cursor !== undefined);
+
+// 3. Verify: a complete dry run must find nothing left.
+const check = await migrateDatastoreTypedNumbers({ client, model, namespace, mode: 'dry-run' });
+const left = check.needsMigration + check.skipped['unsafe-integer'];
+if (left !== 0) throw new Error(`${left} entities still hold integer typed numbers`);
+
+// 4. Only now create the adapters with typedNumbers: 'double'.
+```
+
+`model` is the resolved metadata from `context.meta(Model)`. It supplies the
+kind, the typed number paths, and the `datastore.unindexed` list; a model
+without a `'number'` field type is rejected. `namespace` defaults to the
+client's namespace, and each namespace is migrated separately. `pageSize` (1 to
+1000, default 500) sets the query page, and `keySymbol` is only needed for a
+client without the SDK's `KEY`.
+
+The scan is a kind query read with the SDK's `wrapNumbers: true` option, which
+returns a stored integer as an SDK `Int` and a stored double as a plain number.
+An entity needs migration when a typed number path holds a stored integer. The
+helper walks entities with the adapter's own traversal, so it covers nested
+dotted paths such as `metrics.score` and the numbers in arrays along a path,
+and it never converts a number at an untyped path. An integer-valued double
+such as `10` is already migrated. The report counts each scanned entity once:
+
+- `alreadyMigrated`: no typed number path holds an integer.
+- `needsMigration`: it holds at least one integer the helper converts.
+- `skipped['unsafe-integer']`: it holds an integer outside the safe-integer
+  range, described below.
+
+`migrated` counts the entities an `apply` call rewrote and is `0` in a dry
+run. An entity that needed migration and was not rewritten is also counted
+under `skipped.conflict` or `skipped.changed`. `onSkip` receives each skipped
+entity's reason and key, in the key format of the ID inventory, and is awaited.
+
+Each rewrite runs in its own read-write transaction. The transaction reads the
+entity again with `wrapNumbers`, checks that it still holds an integer at a
+typed number path, and writes back the entity it just read, never the scanned
+copy, so a change made after the scan is kept. A concurrent write between that
+read and the commit aborts the commit; the helper then retries with a new
+read, up to three attempts, and reports an entity that keeps conflicting as
+`conflict`. An entity that was deleted or changed after the scan, and that
+its transaction no longer finds in need of the rewrite, is reported as
+`changed` and nothing is written; the next run classifies it again. The
+`transaction` option takes the same `gaxOptions`, `commitGaxOptions`, and
+`rollbackGaxOptions` as ID repair.
+
+Only the integers at typed number paths change. Every other value is written
+with its stored type by the logic ID repair uses: integers stay integers,
+including those outside the safe-integer range, and doubles stay doubles,
+including integer-valued ones. The entity is rewritten under the SDK key it was
+read with, so the helper takes no `keyEncoding` and covers ancestor-backed
+entities. The write carries the model's `datastore.unindexed` list, exactly as
+an adapter write does, so a migrated entity is stored as an adapter with
+`typedNumbers: 'double'` would have written it. Declare the kind's complete
+exclusion list on the model first: the SDK does not return a stored value's
+exclusion flag, so the rewrite indexes a property that only another writer
+excluded, and fails on one too large to index. Unless `unsafeIntegers: 'round'`
+rounds one, no value changes numerically, so entity caches and search documents
+stay valid.
+
+The migration is idempotent: a second run reports every entity as
+`alreadyMigrated` and writes nothing. `limit` bounds the entities one call
+scans; without it the call scans to the end of the kind. A report with
+`done: false` carries a `cursor` for the next call, which is bound to the kind
+and namespace and rejected for any other. A kind that ends exactly on a limit
+can take one more call that scans nothing. If a call fails after a rewrite
+committed, or its commit outcome is unknown, it throws
+`ActiveTsCommittedTransactionError`; its message names the entity being
+rewritten and its `result` is the report so far, with a `cursor` that scans the
+failed page again. Running a call again is always safe.
+
+A stored integer outside the safe-integer range cannot, in general, become the
+same value as a double. An adapter read of such an entity already fails,
+because the SDK does not decode that integer to a number. By default,
+`unsafeIntegers: 'skip'`, an entity with such an integer at a typed number path
+is left completely unchanged, including its other typed numbers, and `onSkip`
+receives the path as `field` and the integer's decimal text as `value`. Correct
+these entities by hand, or pass `unsafeIntegers: 'round'` to convert each one
+to the nearest double. Rounding loses precision whenever the integer has no
+exact double, and distinct integers can become equal.
+
+An adapter with the default encoding still stores integer-valued typed numbers
+as integers. While one is writing to the kind it creates new entities that
+need migration, and because `update()` writes the whole entity it turns
+migrated entities back. The kind also holds both encodings for as long as the
+migration runs, so typed number filters, sorts, and extrema can be wrong for
+either setting during that time: an integer operand does not match a migrated
+entity, and a double operand does not match one that is not migrated yet. Stop
+every writer of the kind before the `apply` step, and the readers that depend
+on those queries, and start them again with `typedNumbers: 'double'` after the
+verifying dry run. If a default-encoding writer ran during or after an `apply`
+pass, the migration is not finished: stop it, or switch it to
+`typedNumbers: 'double'`, which never stores an integer at a typed path, then
+repeat the `apply` and dry-run steps. Only a clean dry run taken after the last
+default-encoding write shows that the kind is ready. A kind query is not a
+transactional snapshot either, so an entity created during a scan can be missed
+until that final dry run.
+
+The rewrite uses the SDK entity API like ID repair, so the SDK conversions
+listed there apply to each entity it rewrites: a geo point becomes an embedded
+entity, a timestamp loses digits below a millisecond, an embedded entity loses
+its key, and a value loses its `meaning`. Active-ts adapters write none of
+those, so a kind written only through active-ts is unaffected; rewrite a kind
+that another writer populated with such values by other means. Pass the
+`@google-cloud/datastore` client or one whose `runQuery()` and transaction
+`get()` honor `wrapNumbers`: a client that ignores the option returns integers
+as plain numbers, and every entity is then reported as already migrated.
+`apply` also requires the client's `double()` and `transaction()`. Rewrites
+run one transaction at a time; migrate namespaces in parallel processes to go
+faster.
 
 If an ancestor-backed Datastore model declares search indexes, set
 `datastore.ancestorFields` to the payload fields needed by the ancestor resolver.

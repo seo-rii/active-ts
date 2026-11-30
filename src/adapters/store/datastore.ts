@@ -4,9 +4,11 @@ import {
   createDatastoreStoreAdapter as createAdapter,
   createDatastoreNamespaceStoreFactory as createFactory,
   inventoryDatastoreIds as inventory,
+  migrateDatastoreTypedNumbers as migrateTypedNumbers,
   type DatastoreStoreOptions,
   type DatastoreNamespaceStoreFactoryOptions,
-  type DatastoreIdInventoryOptions
+  type DatastoreIdInventoryOptions,
+  type DatastoreTypedNumberMigrationOptions
 } from './datastore-runtime.js';
 export * from './datastore-runtime.js';
 
@@ -20,4 +22,7 @@ export function createDatastoreNamespaceStoreFactory(options: DatastoreNamespace
 }
 export function inventoryDatastoreIds(options: DatastoreIdInventoryOptions) {
   return inventory(options, loadSdk);
+}
+export function migrateDatastoreTypedNumbers(options: DatastoreTypedNumberMigrationOptions) {
+  return migrateTypedNumbers(options, loadSdk);
 }
