@@ -1153,7 +1153,7 @@ function inventoryKeyToSdkOptions(key: DatastoreIdInventoryKey) {
 	return key.namespace === undefined ? { path } : { namespace: key.namespace, path };
 }
 
-async function transactionGet(
+export async function transactionGet(
 	get: (...args: any[]) => any,
 	key: unknown,
 	context: string
@@ -1208,10 +1208,13 @@ function sameRepairPayload(
 	return actual.type === expected.type && 'value' in actual && actual.value === expected.value;
 }
 
-function snapshotEntityForWrite(
+// Copies an entity read with wrapNumbers so each value is written back with its
+// stored type. A caller that replaces the ID field passes its name; that
+// property is copied as read.
+export function snapshotEntityForWrite(
 	entity: Record<string, unknown>,
 	context: string,
-	idField: string,
+	idField: string | undefined,
 	double: DatastoreDouble
 ) {
 	const prototype = Object.getPrototypeOf(entity);
@@ -1243,7 +1246,7 @@ function snapshotEntityForWrite(
 	return snapshot;
 }
 
-type DatastoreDouble = (value: number, context: string) => unknown;
+export type DatastoreDouble = (value: number, context: string) => unknown;
 
 // An entity read with wrapNumbers holds each stored integer as an SDK Int
 // wrapper, which the SDK writes back as the same integer, and each stored
@@ -1279,7 +1282,7 @@ function preserveDatastoreDoubles(value: unknown, double: DatastoreDouble, conte
 }
 
 // The decimal text of an SDK Int wrapper, which extends Number.
-function sdkIntegerText(value: unknown): string | undefined {
+export function sdkIntegerText(value: unknown): string | undefined {
 	if (!(value instanceof Number)) return undefined;
 	const type = Object.getOwnPropertyDescriptor(value, 'type');
 	const text = Object.getOwnPropertyDescriptor(value, 'value');
@@ -1318,7 +1321,10 @@ function normalizeExcludeFromIndexes(
 	return Object.freeze(normalized);
 }
 
-function normalizeTransactionOptions(value: unknown) {
+export function normalizeTransactionOptions(
+	value: unknown,
+	context = 'Datastore ID repair transaction options'
+) {
 	if (value === undefined) {
 		return Object.freeze({
 			gaxOptions: undefined,
@@ -1326,35 +1332,20 @@ function normalizeTransactionOptions(value: unknown) {
 			rollbackGaxOptions: undefined
 		});
 	}
-	const record = configurationRecord(value, 'Datastore ID repair transaction options');
-	assertKnownKeys(
-		record,
-		TRANSACTION_OPTION_KEYS,
-		'Datastore ID repair transaction options',
-		ActiveTsConfigurationError
-	);
+	const record = configurationRecord(value, context);
+	assertKnownKeys(record, TRANSACTION_OPTION_KEYS, context, ActiveTsConfigurationError);
 	return Object.freeze({
 		gaxOptions: snapshotSdkOptions(
-			ownDataValue(record, 'gaxOptions', 'Datastore ID repair transaction options', ActiveTsConfigurationError),
-			'Datastore ID repair transaction options.gaxOptions'
+			ownDataValue(record, 'gaxOptions', context, ActiveTsConfigurationError),
+			`${context}.gaxOptions`
 		),
 		commitGaxOptions: snapshotSdkOptions(
-			ownDataValue(
-				record,
-				'commitGaxOptions',
-				'Datastore ID repair transaction options',
-				ActiveTsConfigurationError
-			),
-			'Datastore ID repair transaction options.commitGaxOptions'
+			ownDataValue(record, 'commitGaxOptions', context, ActiveTsConfigurationError),
+			`${context}.commitGaxOptions`
 		),
 		rollbackGaxOptions: snapshotSdkOptions(
-			ownDataValue(
-				record,
-				'rollbackGaxOptions',
-				'Datastore ID repair transaction options',
-				ActiveTsConfigurationError
-			),
-			'Datastore ID repair transaction options.rollbackGaxOptions'
+			ownDataValue(record, 'rollbackGaxOptions', context, ActiveTsConfigurationError),
+			`${context}.rollbackGaxOptions`
 		)
 	});
 }
@@ -1431,7 +1422,7 @@ function normalizeTarget(
 	return value;
 }
 
-function normalizeNamespace(
+export function normalizeNamespace(
 	value: unknown,
 	context: string,
 	ErrorType: typeof ActiveTsConfigurationError | typeof ActiveTsValidationError
@@ -1468,7 +1459,7 @@ function repairApplyReport(
 	return Object.freeze({ total, processed, repaired, alreadyRepaired, indeterminate });
 }
 
-function configurationRecord(value: unknown, context: string) {
+export function configurationRecord(value: unknown, context: string) {
 	if (!value || typeof value !== 'object' || Array.isArray(value)) {
 		throw new ActiveTsConfigurationError(`${context} must be a plain object.`);
 	}
@@ -1496,7 +1487,7 @@ function validationRecord(value: unknown, context: string) {
 	return value as Record<string, unknown>;
 }
 
-function assertKnownKeys(
+export function assertKnownKeys(
 	record: Record<string, unknown>,
 	allowed: readonly string[],
 	context: string,
@@ -1513,7 +1504,7 @@ function assertKnownKeys(
 	}
 }
 
-function ownDataValue(
+export function ownDataValue(
 	record: Record<string, unknown>,
 	property: string,
 	context: string,
@@ -1540,7 +1531,7 @@ function ownRequiredDataValue(
 	return ownDataValue(record, property, context, ErrorType);
 }
 
-function optionalDataMember(target: object, property: string, context: string) {
+export function optionalDataMember(target: object, property: string, context: string) {
 	let current: object | null = target;
 	while (current && current !== Object.prototype) {
 		if (Object.prototype.hasOwnProperty.call(current, property)) {
@@ -1555,7 +1546,7 @@ function optionalDataMember(target: object, property: string, context: string) {
 	return undefined;
 }
 
-function requiredMethod(target: object, property: string, context: string) {
+export function requiredMethod(target: object, property: string, context: string) {
 	const value = optionalDataMember(target, property, context);
 	if (typeof value === 'function') return value.bind(target);
 	throw new ActiveTsConfigurationError(`${context} must be a function.`);

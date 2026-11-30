@@ -34,7 +34,8 @@ import {
 	createDatastoreIdRepairManifest,
 	createDatastoreNamespaceStoreFactory,
 	createDatastoreStoreAdapter,
-	inventoryDatastoreIds
+	inventoryDatastoreIds,
+	migrateDatastoreTypedNumbers
 } from '../../build/src/adapters/store/datastore.js';
 import { datastoreSearchScopeForStore } from '../../build/src/core/datastore-search-scope.js';
 import { withDatastoreSearchNamespace } from '../../build/src/core/search-utils.js';
@@ -929,6 +930,145 @@ if (targets.has('datastore')) {
 			assert.deepEqual([final.scanned, final.counts.match], [4, 4]);
 		} finally {
 			await client.delete([1, 2, 3, 4, '4'].map(repairKey)).catch(() => undefined);
+		}
+	}
+	// A kind populated with the default encoding holds integer-valued typed
+	// numbers as integers, below every double. The migration helper rewrites
+	// them as doubles so a typedNumbers: 'double' adapter compares the whole
+	// kind numerically.
+	{
+		const migrationKind = `integration_datastore_number_migration_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
+		class IntegrationDatastoreNumberMigrationRecord extends Model {}
+		defineModel({ name: migrationKind })
+			.id('id')
+			.fieldType('price', 'number')
+			.fieldType('metrics.score', 'number')
+			.fieldType('prices', 'number')
+			.validate((input) => input)
+			.datastore({ unindexed: ['note'] })
+			.attach(IntegrationDatastoreNumberMigrationRecord);
+		const sdkAdapter = await createDatastoreStoreAdapter({ client, namespace });
+		const doubleAdapter = await createDatastoreStoreAdapter({ client, namespace, typedNumbers: 'double' });
+		const migrationMeta = createActiveTs({ stores: { default: sdkAdapter } }).meta(IntegrationDatastoreNumberMigrationRecord);
+		const migrationRow = (id, price, prices) => ({ id, price, metrics: { score: price, raw: id }, prices, count: id, note: `note-${id}` });
+		const migrationRows = [
+			migrationRow(1, 10, [1, 2.5]),
+			migrationRow(2, 9.99, [0.5]),
+			migrationRow(3, 11.5, [3]),
+			migrationRow(4, 12, [1.5]),
+			migrationRow(5, 8, [0.25]),
+			migrationRow(6, 10.5, [0.75])
+		];
+		const migrate = (options) => migrateDatastoreTypedNumbers({ client, model: migrationMeta, namespace, ...options });
+		const migrationCounts = (report) => [report.scanned, report.needsMigration, report.alreadyMigrated, report.migrated];
+		const noSkips = { 'unsafe-integer': 0, conflict: 0, changed: 0 };
+		// With wrapNumbers the SDK returns a stored integer as an Int and a stored double as a number.
+		const storedNumberTypes = async () => {
+			const [entities] = await client.runQuery(client.createQuery(namespace, migrationKind), { wrapNumbers: true });
+			const type = (value) => client.isInt(value) ? 'integer' : typeof value === 'number' ? 'double' : typeof value;
+			return Object.fromEntries(entities.map((entity) => [Number(entity.id), {
+				price: type(entity.price), score: type(entity.metrics.score), prices: entity.prices.map(type),
+				raw: type(entity.metrics.raw), count: type(entity.count)
+			}]));
+		};
+		const untypedIntegers = { raw: 'integer', count: 'integer' };
+		const pricesAbove = async (adapter, field, direction = 'asc') => (await adapter.query(migrationMeta, {
+			where: [{ field, op: '>', value: 9.5 }], or: [], sort: [{ field, direction }], include: []
+		})).list.map((row) => row.price);
+		try {
+			for (const row of migrationRows) await sdkAdapter.create(migrationMeta, row.id, row);
+			const seededTypes = await storedNumberTypes();
+			assert.deepEqual(seededTypes[1], { price: 'integer', score: 'integer', prices: ['integer', 'double'], ...untypedIntegers });
+			assert.deepEqual(seededTypes[2], { price: 'double', score: 'double', prices: ['double'], ...untypedIntegers });
+			// Before the migration a double operand compares only the fractions.
+			assert.deepEqual(await pricesAbove(doubleAdapter, 'price'), [9.99, 10.5, 11.5]);
+
+			const dryRun = await migrate({ mode: 'dry-run' });
+			assert.deepEqual(dryRun, {
+				kind: migrationKind, namespace, mode: 'dry-run', fields: ['price', 'metrics.score', 'prices'],
+				scanned: 6, pages: dryRun.pages, needsMigration: 4, alreadyMigrated: 2, migrated: 0, skipped: noSkips, done: true
+			});
+			assert.deepEqual(await storedNumberTypes(), seededTypes, 'a dry run changes nothing');
+
+			// Apply in bounded calls, resuming from each report's cursor.
+			const applied = [];
+			let resumeCursor;
+			for (let call = 0; call < 10; call++) {
+				const report = await migrate({ mode: 'apply', limit: 4, pageSize: 3, ...(resumeCursor ? { cursor: resumeCursor } : {}) });
+				assert.deepEqual(report.skipped, noSkips);
+				applied.push(report);
+				if (report.done) break;
+				assert.ok(report.cursor);
+				resumeCursor = report.cursor;
+			}
+			assert.equal(applied.at(-1).done, true);
+			assert.ok(applied.length > 1, 'the kind takes more than one bounded call');
+			assert.ok(applied.every((report) => report.scanned <= 4));
+			const total = (name) => applied.reduce((sum, report) => sum + report[name], 0);
+			assert.deepEqual(['scanned', 'needsMigration', 'alreadyMigrated', 'migrated'].map(total), [6, 4, 2, 4]);
+			const migratedTypes = await storedNumberTypes();
+			for (const row of migrationRows) {
+				assert.deepEqual(migratedTypes[row.id], {
+					price: 'double', score: 'double', prices: row.prices.map(() => 'double'), ...untypedIntegers
+				}, `row ${row.id}`);
+				assert.deepEqual(await doubleAdapter.get(migrationMeta, row.id), row);
+			}
+			const [byNote] = await client.runQuery(client.createQuery(namespace, migrationKind).filter('note', '=', 'note-1'));
+			assert.deepEqual(byNote, [], 'the rewrite keeps the model index exclusion');
+
+			// The typedNumbers: 'double' adapter now compares the whole kind numerically.
+			for (const field of ['price', 'metrics.score']) {
+				assert.deepEqual(await pricesAbove(doubleAdapter, field), [9.99, 10, 10.5, 11.5, 12], field);
+			}
+			assert.deepEqual(await pricesAbove(doubleAdapter, 'price', 'desc'), [12, 11.5, 10.5, 10, 9.99]);
+			for (const [where, ids] of [
+				[{ field: 'price', op: '=', value: 10 }, [1]],
+				[{ field: 'price', op: '<', value: 10 }, [2, 5]],
+				[{ field: 'price', op: '>=', value: 10 }, [1, 3, 4, 6]],
+				[{ field: 'price', op: 'between', value: 9.5, value2: 11 }, [1, 2, 6]],
+				[{ field: 'prices', op: '=', value: 1 }, [1]],
+				[{ field: 'prices', op: '<', value: 1 }, [2, 5, 6]]
+			]) {
+				const result = await doubleAdapter.query(migrationMeta, { where: [where], or: [], sort: [], include: [] });
+				assert.deepEqual(result.list.map((row) => row.id).sort(), ids, JSON.stringify(where));
+			}
+			// The legacy emulator rejects the != filter of an unfiltered typed min/max.
+			for (const [op, where, expected] of [
+				['min', { field: 'price', op: '>', value: 9.5 }, 9.99], ['max', { field: 'price', op: '>', value: 9.5 }, 12],
+				['min', { field: 'price', op: '<', value: 10.5 }, 8], ['max', { field: 'price', op: '<', value: 10.5 }, 10]
+			]) {
+				const result = await doubleAdapter.aggregate(migrationMeta, { where: [where], or: [], aggregates: [{ op, field: 'price', as: 'value' }] });
+				assert.equal(result.value, expected, `${op} ${JSON.stringify(where)}`);
+			}
+			const paged = [];
+			let pageCursor;
+			for (let page = 0; page < 10; page++) {
+				const result = await doubleAdapter.query(migrationMeta, {
+					where: [], or: [], sort: [{ field: 'price', direction: 'asc' }], include: [], limit: 2, ...(pageCursor ? { cursor: pageCursor } : {})
+				});
+				paged.push(...result.list.map((row) => row.price));
+				if (!result.more) break;
+				assert.ok(result.cursor);
+				pageCursor = result.cursor;
+			}
+			assert.deepEqual(paged, [8, 9.99, 10, 10.5, 11.5, 12]);
+
+			// A second run has nothing to do.
+			for (const mode of ['apply', 'dry-run']) {
+				const again = await migrate({ mode });
+				assert.deepEqual([...migrationCounts(again), again.skipped, again.done], [6, 0, 6, 0, noSkips, true], mode);
+			}
+			assert.deepEqual(await storedNumberTypes(), migratedTypes);
+
+			// A writer still on the default encoding stores an integer again, and
+			// the next run converts it.
+			await sdkAdapter.update(migrationMeta, 5, { ...migrationRows[4], price: 13 });
+			assert.equal((await storedNumberTypes())[5].price, 'integer');
+			assert.deepEqual(migrationCounts(await migrate({ mode: 'dry-run' })), [6, 1, 5, 0]);
+			assert.deepEqual(migrationCounts(await migrate({ mode: 'apply' })), [6, 1, 5, 1]);
+			assert.deepEqual(await pricesAbove(doubleAdapter, 'price'), [9.99, 10, 10.5, 11.5, 12, 13]);
+		} finally {
+			await doubleAdapter.bulk.deleteMany(migrationMeta, migrationRows.map((row) => row.id)).catch(() => undefined);
 		}
 	}
 	// Untyped filters are applied in process over every candidate page. A native
