@@ -539,3 +539,22 @@ const report = await runStoreAdapterDifferentialContract(datastoreStore, {
 });
 for (const { name, error } of report.divergences) console.error(name, error.cause);
 ```
+
+The backend smoke uses this as a regression gate for the Google adapters.
+[`store-parity-gate.mjs`](../test/integration/store-parity-gate.mjs) runs the
+contract in collect mode for seeds 17 and 29 against the Datastore adapter on
+both Datastore emulators (with `allowQueryScanFallback`,
+`allowAggregateScanFallback` and a read time for the aggregate cases) and
+against the Firestore adapter (with `allowAggregateScanFallback`). The
+diverging cases must be exactly the known list below, and each must fail with
+the rejection its entry names. A new divergence fails the step, and so does a
+listed case that passes or that fails in another way, such as a wrong result,
+so an entry is removed together with the fix for it. Every other case must
+have run or been skipped for a capability one of the two stores does not
+declare: `utf16StringOrder` on both adapters and `missingFieldNulls` on
+Firestore. The cursor cases run for each store that declares cursors.
+
+| Adapter | Known divergence | Reason |
+| --- | --- | --- |
+| Datastore | none | |
+| Firestore | `mixed-asc-page`, `mixed-desc-page` | Firestore rejects `orderBy()` on a field without `fieldType()` metadata, because the backend omits documents that lack the ordered field. The fixture's `mixed` field holds several types, so it cannot be declared. Datastore passes the same cases: their untyped `group` filter takes its portable candidate path, which sorts in process. |

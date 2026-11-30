@@ -1,5 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { MemoryStoreAdapter, type AggregatePlan, type QueryPlan, type QueryResult } from '../src/index.js';
 import {
 	createStoreParityFixture,
@@ -179,4 +182,58 @@ test('Differential contract merges candidate aggregate metadata taken after the 
 	assert.deepEqual(result, { seed: 17, ...passing });
 	assert.deepEqual(rowsAtCall, [createStoreParityFixture(17).rows.length], 'called once, after the rows are written');
 	assert.deepEqual(supplied.seen, Array.from({ length: 6 }, () => ({ snapshot: 42 })));
+});
+
+test('Backend smoke parity gate fails on a new divergence and on a known one that passes', async () => {
+	// The gate lives with the backend smoke; it loads the built package.
+	const gate = await import(pathToFileURL(resolve('test/integration/store-parity-gate.mjs')).href);
+	const diverging = () => queryStore((result, plan) => hasWhere(plan, '<', '\uE000') ? { ...result, count: (result.count ?? 0) + 1 } : result);
+	const name = caseName('<', '\uE000');
+	const listed = { reason: 'test divergence', cause: /^Expected values to be strictly deep-equal/ };
+	const run = (adapter: MemoryStoreAdapter, known: unknown, extra: object = {}) =>
+		gate.runStoreParityGate({ target: 'memory', adapter, known, ...extra }) as Promise<void>;
+	const silent = async (work: () => Promise<void>) => {
+		const log = console.log;
+		console.log = () => undefined;
+		try { await work(); } finally { console.log = log; }
+	};
+
+	await silent(() => run(new MemoryStoreAdapter(), {}));
+	await silent(() => run(diverging(), { [name]: listed }));
+	await assert.rejects(
+		run(diverging(), {}),
+		(error: Error) => error.message.includes(`new divergence ${name}: `) && (error.cause as Error).message.endsWith(`case=${name}`)
+	);
+	await assert.rejects(run(new MemoryStoreAdapter(), { [name]: listed }), new RegExp('is listed as a known divergence but passed'));
+	await assert.rejects(run(diverging(), { [name]: listed, 'label-asc': listed }), /label-asc is listed as a known divergence but passed/);
+	// A listed rejection that turns into another failure, such as a wrong result, is not covered by its entry.
+	await assert.rejects(
+		run(diverging(), { [name]: { reason: 'a listed rejection', cause: /requires fieldType metadata/ } }),
+		(error: Error) => error.message.includes(`${name} no longer fails as listed: Expected values to be strictly deep-equal`)
+	);
+	await assert.rejects(run(diverging(), { [name]: { ...listed, reason: ' ' } }), /needs a reason/);
+	await assert.rejects(run(diverging(), { [name]: { reason: 'no failure' } }), /needs the failure it must keep showing/);
+	await assert.rejects(gate.runStoreParityGate({ target: 'unlisted', adapter: new MemoryStoreAdapter() }), /No known-divergence list/);
+
+	// A case is only skipped for a capability a store does not declare.
+	const withoutOffset = new (class extends MemoryStoreAdapter {
+		override readonly capabilities = { ...new MemoryStoreAdapter().capabilities, offset: false };
+	})();
+	await silent(() => run(withoutOffset, {}, { seeds: [17] }));
+
+	// The shipped lists name each target and stay documented.
+	type Known = Record<string, { reason: string; cause: RegExp }>;
+	const shipped = gate.KNOWN_STORE_PARITY_DIVERGENCES as Record<string, Known>;
+	assert.deepEqual(Object.keys(shipped), ['datastore', 'firestore']);
+	assert.deepEqual(shipped.datastore, {});
+	assert.deepEqual(Object.keys(shipped.firestore), ['mixed-asc-page', 'mixed-desc-page']);
+	const fixtureNames = new Set(createStoreParityFixture(17).queries.map((entry) => entry.name));
+	const docs = readFileSync('docs/testing.md', 'utf8');
+	for (const [target, known] of Object.entries(shipped)) {
+		for (const [knownName, entry] of Object.entries(known)) {
+			assert.ok(fixtureNames.has(knownName), `${target} ${knownName} is a fixture case`);
+			assert.ok(entry.reason.trim().length > 0 && entry.cause instanceof RegExp);
+			assert.ok(docs.includes(`\`${knownName}\``), `docs/testing.md explains ${knownName}`);
+		}
+	}
 });

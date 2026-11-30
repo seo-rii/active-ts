@@ -6,6 +6,7 @@ import { runPostgresSchemaContract } from './postgres-schema.mjs';
 import { runMongoNumericFieldOrder } from './mongodb-numeric-fields.mjs';
 import { runMongoAggregateParity, runFirestoreAggregateParity } from './aggregate-parity.mjs';
 import { runDatastorePortableCursorSmoke } from './datastore-portable-cursors.mjs';
+import { runStoreParityGate } from './store-parity-gate.mjs';
 import { runSearchAdapterFuzz } from './search-fuzz.mjs';
 import {
 	StoreOutboxAdapter,
@@ -661,6 +662,13 @@ if (targets.has('datastore')) {
 		adapter,
 		otherNamespaceAdapter: await namespaceStoreFactory.forNamespace(`active_ts_${randomUUID().replace(/-/g, '')}`),
 		nextReadTime: nextDatastoreReadTime
+	});
+	// The fixture's average cases aggregate two specs, which this adapter scans
+	// at one read time. It is taken after the fixture rows are written.
+	await runStoreParityGate({
+		target: 'datastore',
+		adapter,
+		candidateAggregateMeta: async () => datastoreReadOptions({ readTime: await nextDatastoreReadTime() }).meta
 	});
 	const nativeModelName = `integration_datastore_native_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
 	const nativeKeyModelName = `integration_datastore_native_key_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
@@ -1642,6 +1650,7 @@ if (targets.has('firestore')) {
 				assertNativeAlphaProbeResult(result.list);
 			}
 		});
+		await runStoreParityGate({ target: 'firestore', adapter });
 		const nativeModelName = `integration_firestore_native_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
 		const aggregateModelName = `integration_firestore_aggregate_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
 		const bulkModelName = `integration_firestore_bulk_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
