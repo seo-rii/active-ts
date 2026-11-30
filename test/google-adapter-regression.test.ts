@@ -5725,18 +5725,22 @@ test('Datastore continuation cursors round-trip SDK cursors and fail closed on s
 	);
 	assert.equal(runQueryCalls, callsBeforeInvalidCursor);
 
+	// Query scan fallback pages with its own keyset cursors; an SDK cursor
+	// envelope is not one of them.
 	const fallback = await createDatastoreStoreAdapter({
 		client,
 		allowQueryScanFallback: true
 	});
+	const callsBeforeFallbackCursor = runQueryCalls;
 	await assert.rejects(
 		() => fallback.query(meta, {
 			...continuationPlan,
 			where: [{ field: 'handle', op: '!=', value: 'other' }],
 			cursor: first.cursor
 		}),
-		/continuation cursors are not supported with query scan fallback/
+		/Invalid Datastore continuation cursor/
 	);
+	assert.equal(runQueryCalls, callsBeforeFallbackCursor);
 });
 
 test('Datastore resolves SDK project ids and binds injected-client cursors to configured projects', async () => {
@@ -12697,9 +12701,11 @@ test('Datastore query scan fallback permits in-memory sort plans rejected by Goo
 		limit: 1
 	});
 
+	assert.equal(typeof result.cursor, 'string');
 	assert.deepEqual(result, {
 		list: [{ id: 2, handle: 'alpha', optionalMarker: 'set', score: 20 }],
 		count: 1,
+		cursor: result.cursor,
 		more: true
 	});
 	const offsetResult = await datastore.query(meta, {
@@ -12715,7 +12721,20 @@ test('Datastore query scan fallback permits in-memory sort plans rejected by Goo
 		count: 1,
 		more: false
 	});
+	// The cursor of the first page continues in the same in-process order.
+	const cursorResult = await datastore.query(meta, {
+		where: [{ field: 'optionalMarker', op: '!=', value: null }],
+		or: [],
+		sort: [{ field: 'handle', direction: 'asc' }],
+		include: [],
+		limit: 1,
+		cursor: result.cursor
+	});
+	assert.deepEqual(cursorResult, offsetResult);
 	assert.deepEqual(calls, [
+		'createQuery',
+		'limit:500',
+		'runQuery',
 		'createQuery',
 		'limit:500',
 		'runQuery',

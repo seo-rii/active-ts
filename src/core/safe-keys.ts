@@ -128,10 +128,13 @@ export function assertSafeResultCount(count: unknown, context = 'result count'):
 	return count;
 }
 
+/** Longest cursor string `assertSafeCursor()` accepts. */
+export const MAX_SAFE_CURSOR_LENGTH = 4096;
+
 export function assertSafeCursor(cursor: unknown, context = 'cursor') {
 	if (cursor === undefined) return undefined;
 	if (typeof cursor !== 'string') throw new ActiveTsValidationError(`${context} must be a string.`);
-	if (cursor.length > 4096) throw new ActiveTsValidationError(`${context} is too long.`);
+	if (cursor.length > MAX_SAFE_CURSOR_LENGTH) throw new ActiveTsValidationError(`${context} is too long.`);
 	if (cursor.includes('\0')) throw new ActiveTsValidationError(`${context} must not contain null bytes.`);
 	return cursor;
 }

@@ -5,6 +5,7 @@ import { runPostgresConcurrencyContract } from './postgres-concurrency.mjs';
 import { runPostgresSchemaContract } from './postgres-schema.mjs';
 import { runMongoNumericFieldOrder } from './mongodb-numeric-fields.mjs';
 import { runMongoAggregateParity, runFirestoreAggregateParity } from './aggregate-parity.mjs';
+import { runDatastorePortableCursorSmoke } from './datastore-portable-cursors.mjs';
 import { runSearchAdapterFuzz } from './search-fuzz.mjs';
 import {
 	StoreOutboxAdapter,
@@ -655,6 +656,11 @@ if (targets.has('datastore')) {
 			});
 			assertNativeAlphaProbeResult(result.list);
 		}
+	});
+	await runDatastorePortableCursorSmoke({
+		adapter,
+		otherNamespaceAdapter: await namespaceStoreFactory.forNamespace(`active_ts_${randomUUID().replace(/-/g, '')}`),
+		nextReadTime: nextDatastoreReadTime
 	});
 	const nativeModelName = `integration_datastore_native_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
 	const nativeKeyModelName = `integration_datastore_native_key_${randomUUID().replace(/-/g, '').slice(0, 12)}`;

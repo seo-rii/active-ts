@@ -436,6 +436,14 @@ counter proves rejected sum/avg operations make no reads without scan opt-in.
 These tests do not establish distributed failover, production query costs or
 load capacity.
 
+[`datastore-portable-cursors.mjs`](../test/integration/datastore-portable-cursors.mjs)
+pages the Datastore query paths that filter and sort in process, on both
+Datastore emulators: the portable candidate path and query scan fallback, with
+page sizes 1, 3 and 7, ascending and descending sorts over tied, null and
+missing values, projections, ancestor scopes, ids shared by several ancestors
+and one read time. Every paged result must equal the unpaged one, and a cursor
+from another path, query, read time, ancestor or namespace must be rejected.
+
 The PostgreSQL target also runs
 [`postgres-outcome.mjs`](../test/integration/postgres-outcome.mjs). Its eight
 cases inspect durable rows through a separately reserved connection: confirmed
