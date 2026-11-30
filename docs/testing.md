@@ -511,3 +511,31 @@ with a native-only query body against the service container.
 import { runStoreAdapterDifferentialContract } from 'active-ts/testing';
 await runStoreAdapterDifferentialContract(sqliteStore, { seed: 17 });
 ```
+
+The order of a query without `orderBy()` is not part of the portable contract.
+[Concepts](concepts.md) asks for an explicit `orderBy()` whenever page
+boundaries must be repeatable; PostgreSQL, MongoDB, Firestore and Datastore's
+native path send no order for such a query, and the Google backends then
+return rows in key order, where `number:11` sorts before `number:2`. The
+differential contract therefore compares a query that has no sort, limit or
+offset as a set of rows: the same rows, `count` and `more`, in any order. A
+sorted query, and any query with a limit or an offset, is compared in order.
+
+By default the contract rejects at the first failing case. With
+`divergences: 'collect'` it runs every case and also returns the failing ones
+as `divergences`. Each entry has the case `name` and an `error` that names the
+seed and case and carries the failure as its `cause`. Fixture setup and
+cleanup failures still reject. `candidateAggregateMeta` is called once, after
+the fixture rows are written, and its result is merged into the candidate's
+aggregate plans. The Datastore adapter needs it: the fixture's average cases
+combine `avg` with `count`, which Datastore answers with a scan that requires
+one read time.
+
+```ts doc-test=fragment
+const report = await runStoreAdapterDifferentialContract(datastoreStore, {
+	seed: 17,
+	divergences: 'collect',
+	candidateAggregateMeta: () => datastoreReadOptions({ readTime }).meta
+});
+for (const { name, error } of report.divergences) console.error(name, error.cause);
+```
