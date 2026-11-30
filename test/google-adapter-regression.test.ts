@@ -16078,7 +16078,12 @@ test('Firestore aborted commits retain definitive rollback callbacks', async () 
 				const TxRecord = DatastoreTransactionRecord.use(tx) as unknown as typeof DatastoreTransactionRecord;
 				await TxRecord.create({ id: 62, handle: 'aborted' });
 			}),
-		(error: unknown) => error === abortError
+		(error: unknown) => {
+			// An aborted commit is a conflict; the SDK error stays available as its cause.
+			assert.ok(error instanceof ActiveTsConflictError);
+			assert.equal((error as { cause?: unknown }).cause, abortError);
+			return true;
+		}
 	);
 	assert.deepEqual(deferred, ['rollback']);
 });
