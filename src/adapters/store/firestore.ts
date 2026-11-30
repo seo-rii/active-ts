@@ -877,13 +877,41 @@ export async function createFirestoreStoreAdapter(options: FirestoreStoreOptions
 			let transactionRegisteredCreate = false;
 			let transactionRegisteredWrite = false;
 			let transactionCallbackCompleted = false;
+			// Why the SDK's commit of the previous attempt failed, when the adapter
+			// could observe it.
+			let commitFailure: { error: unknown } | undefined;
+			let observedTransaction: unknown;
 			const run = async (rawTransaction: unknown) => {
 				if (transactionCallbackCompleted && transactionRegisteredWrite) {
-					throw markTransactionRollbackSkipped(
-						new ActiveTsConfigurationError(
-							'Firestore transaction write outcome is unknown because the Firestore SDK retried after a completed write attempt.'
-						)
-					);
+					// The SDK calls the callback again after a failed commit without
+					// saying why. A rejected commit (ABORTED for contention) applied
+					// nothing, so that retry cannot write twice. After any other
+					// failure, or one the adapter could not observe, the first attempt
+					// may have been applied and the callback must not run again.
+					const failure = commitFailure;
+					if (failure === undefined) {
+						throw markTransactionRollbackSkipped(
+							new ActiveTsConfigurationError(
+								'Firestore transaction write outcome is unknown because the Firestore SDK retried after a completed write attempt.'
+							)
+						);
+					}
+					if (!isFirestoreAbortedError(failure.error) && !isFirestoreDefiniteTransactionFailure(failure.error)) {
+						throw markTransactionRollbackSkipped(
+							new ActiveTsUnknownTransactionOutcomeError(
+								`Firestore transaction commit outcome is unknown: ${safeErrorMessage(failure.error)}`,
+								'commit',
+								failure.error
+							)
+						);
+					}
+				}
+				commitFailure = undefined;
+				if (observedTransaction !== rawTransaction) {
+					observedTransaction = rawTransaction;
+					observeFirestoreTransactionCommit(rawTransaction, (error) => {
+						commitFailure = { error };
+					});
 				}
 				transactionRegisteredCreate = false;
 				transactionRegisteredWrite = false;
@@ -1198,6 +1226,12 @@ export async function createFirestoreStoreAdapter(options: FirestoreStoreOptions
 						error
 					);
 					throw markTransactionRollbackSkipped(uncertain);
+				}
+				if (effectiveReadOnly !== true && transactionCallbackCompleted && isFirestoreAbortedError(error)) {
+					// The commit lost to a concurrent transaction, on the only attempt
+					// or after the SDK's retries.
+					confirmTransactionRollback(fn);
+					throw firestoreTransactionConflict(error);
 				}
 				if (isFirestoreDefiniteTransactionFailure(error)) confirmTransactionRollback(fn);
 				throw error;
@@ -1580,6 +1614,58 @@ function isFirestoreDefiniteTransactionFailure(error: unknown) {
 		code === 'resource-exhausted' || code === 'RESOURCE_EXHAUSTED' || code === 'failed-precondition' || code === 'FAILED_PRECONDITION' ||
 		code === 'aborted' || code === 'ABORTED' || code === 'out-of-range' || code === 'OUT_OF_RANGE' ||
 		code === 'unimplemented' || code === 'UNIMPLEMENTED' || code === 'unauthenticated' || code === 'UNAUTHENTICATED';
+}
+
+function isFirestoreAbortedError(error: unknown) {
+	const code = ownErrorValue(error, 'code');
+	// 409 is the HTTP form of ABORTED, which the SDK retries the same way.
+	return code === 10 || code === 409 || code === 'aborted' || code === 'ABORTED';
+}
+
+function firestoreTransactionConflict(error: unknown) {
+	const conflict = new ActiveTsConflictError(`Firestore transaction aborted: ${safeErrorMessage(error)}`);
+	defineDataProperty(conflict, 'cause', error, { enumerable: false, configurable: true });
+	return conflict;
+}
+
+/**
+ * A read-write SDK transaction commits through the transaction object's own
+ * `commit()` once the callback returns, and calls the callback again when that
+ * commit fails with a retryable status, without passing the failure on. Wrapping
+ * `commit()` on the instance tells the adapter why an attempt failed. A
+ * transaction object without `commit()`, or one that cannot be extended,
+ * reports nothing and keeps the conservative behavior.
+ */
+function observeFirestoreTransactionCommit(transaction: unknown, onFailure: (error: unknown) => void) {
+	if (!transaction || typeof transaction !== 'object' || !Object.isExtensible(transaction)) return;
+	let commit: unknown;
+	try {
+		commit = (transaction as { commit?: unknown }).commit;
+	} catch {
+		return;
+	}
+	if (typeof commit !== 'function') return;
+	const original = commit;
+	const observed = function (this: unknown, ...args: unknown[]): unknown {
+		let result: unknown;
+		try {
+			result = Reflect.apply(original, this, args);
+		} catch (error) {
+			onFailure(error);
+			throw error;
+		}
+		if (!result || (typeof result !== 'object' && typeof result !== 'function')) return result;
+		if (typeof (result as { then?: unknown }).then !== 'function') return result;
+		return (result as PromiseLike<unknown>).then(undefined, (error: unknown) => {
+			onFailure(error);
+			throw error;
+		});
+	};
+	try {
+		defineDataProperty(transaction, 'commit', observed, { enumerable: false, configurable: true, writable: true });
+	} catch {
+		// Not observable; the caller treats an SDK retry after a write as unknown.
+	}
 }
 
 function isFirestoreCommitOutcomeUnknownError(error: unknown) {

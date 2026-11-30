@@ -1153,6 +1153,18 @@ timeouts. Firestore SDK transactions do not expose portable savepoints, so
 `readOnly`, and `readTime`; active-ts `readOnly` is merged
 into those SDK options and rejects writes before reaching the SDK transaction
 object.
+The SDK runs the callback again after an attempt it can retry, up to
+`maxAttempts` times (five by default), so the callback must be idempotent. A
+commit that was aborted by a concurrent transaction applied nothing, and the
+adapter lets the SDK retry it; a commit aborted on every attempt raises
+`ActiveTsConflictError` with the SDK error as its `cause`. After a commit whose
+outcome is unknown, such as `UNAVAILABLE` or `DEADLINE_EXCEEDED`, the callback
+never runs again, because the first attempt may have been applied, and the
+transaction raises `ActiveTsUnknownTransactionOutcomeError` with
+`phase === "commit"`. The adapter learns why a commit failed by wrapping the
+SDK transaction object's `commit()`; with a client whose transaction object
+has no such method or cannot be extended, any SDK retry after a completed
+write attempt is refused as unknown.
 Firestore always provides `capabilities.optimisticLock`, so models with a
 numeric `version` field can `save()` and `delete()`; see
 [optimistic locking](extensions.md#optimistic-locking).
