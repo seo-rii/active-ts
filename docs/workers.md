@@ -49,6 +49,34 @@ to an explicit request context with `Model.use(context)`; transaction handles,
 viewer state and request I/O belong to their own request. Do not update a global
 default context for concurrent requests.
 
+## Rollback after a cancelled request
+
+A Workers gRPC transport usually offers one cancellation scope per request, and
+the Datastore adapter's `gaxOptions` provider is the place to attach it. Once
+that scope is cancelled or past its deadline, every later call that carries it
+fails before it is sent. Do not attach it to `rollback`: the Rollback after a
+failed or cancelled Commit would never reach Datastore, and the transaction
+would hold its locks until the server expires it
+(measured in the `gaxOptions` provider notes under [Store Adapters](adapters.md#store-adapters)). Give that call a
+scope of its own with a short deadline. With `workers-grpc-adapter`:
+
+```ts doc-test=fragment
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { createCancellationScope } from '@grpc/grpc-js/sdk';
+
+// One scope per incoming request, stored for the request's duration.
+const requestScope = new AsyncLocalStorage<ReturnType<typeof createCancellationScope>>();
+
+const gaxOptions = ({ operation }: { operation: string }) => operation === 'rollback'
+	? createCancellationScope({ deadline: Date.now() + 5_000 }).gaxOptions()
+	: requestScope.getStore()?.gaxOptions();
+```
+
+The Rollback must also finish before the Worker's request ends. The adapter
+awaits it before `commit()` rejects, so awaiting the write in the handler is
+enough while the client is connected; pass the handler's promise to
+`ctx.waitUntil()` to cover a client that disconnects.
+
 ## Closing clients in Workers
 
 In Workers the convenience entries cannot load the optional SDK, so the
