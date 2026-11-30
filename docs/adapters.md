@@ -311,6 +311,41 @@ after a failed Commit. ID repair transactions do not take the Rollback over:
 after a failed repair Commit, the SDK's Rollback does not carry the helper's
 `rollbackGaxOptions`.
 
+Give `rollback` options that still work once the request is cancelled or out of
+time. A provider that returns the request's cancellation handle or remaining
+deadline for every operation also applies it to the Rollback after a failed
+Commit. That Rollback then fails locally and never reaches Datastore: the
+transaction keeps its locks until the server expires it, and other writers to
+the same entities wait and then fail with `ABORTED`. In a Worker, against the
+Datastore-mode emulator, the next write to an entity after such a cancelled
+Commit failed with `ABORTED: Transaction lock timeout` after 6 seconds; with
+separate Rollback options it succeeded in 76 milliseconds. Return a short
+budget of its own for `rollback`:
+
+```ts doc-test=typecheck
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { createDatastoreStoreAdapter } from 'active-ts/adapters/store/datastore-injected';
+
+declare const client: object;
+declare const keySymbol: symbol;
+
+const requestDeadline = new AsyncLocalStorage<number>();
+
+const store = await createDatastoreStoreAdapter({
+	client,
+	keySymbol,
+	gaxOptions: ({ operation }) => {
+		// The Rollback must reach Datastore even when the request has no time left.
+		if (operation === 'rollback') return { timeout: 5_000 };
+		const deadline = requestDeadline.getStore();
+		return deadline === undefined ? undefined : { timeout: Math.max(1, deadline - Date.now()) };
+	}
+});
+```
+
+A transport's cancellation handle needs the same care; see
+[Rollback after a cancelled request](workers.md#rollback-after-a-cancelled-request).
+
 Datastore key encoding is selected once per adapter. The default
 `keyEncoding: 'active-ts'` preserves active-ts's canonical physical names:
 numeric `17` is stored as the Datastore name `number:17`, while string `"17"`
