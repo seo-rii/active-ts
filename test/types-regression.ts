@@ -47,7 +47,11 @@ import type {
 	DatastoreModelTransactionOptions,
 	DatastoreStoreTransactionOptions,
 	DatastoreTransactionNativeOptions,
-	DatastoreTransactionOptions
+	DatastoreTransactionOptions,
+	DatastoreTypedNumberMigrationOptions,
+	DatastoreTypedNumberMigrationReport,
+	DatastoreTypedNumberMigrationSkip,
+	DatastoreTypedNumberMigrationSkipReason
 } from '../src/adapters/store/datastore.js';
 import {
 	applyDatastoreIdRepairManifest,
@@ -55,7 +59,8 @@ import {
 	datastoreModelTransactionOptions,
 	datastoreStoreTransactionOptions,
 	datastoreTransactionOptions,
-	inventoryDatastoreIds
+	inventoryDatastoreIds,
+	migrateDatastoreTypedNumbers
 } from '../src/adapters/store/datastore.js';
 import type { FirestoreTransactionNativeOptions } from '../src/adapters/store/firestore.js';
 
@@ -181,6 +186,30 @@ async function projectionTypes() {
 			confirm: datastoreRepairManifest.digest,
 			transaction: datastoreNativeOptions
 		});
+	const datastoreTypedNumberMigrationOptions: DatastoreTypedNumberMigrationOptions = {
+		client: {},
+		model: context.meta(TypeProjectionRecord),
+		mode: 'dry-run',
+		namespace: 'tenant',
+		pageSize: 500,
+		limit: 5000,
+		unsafeIntegers: 'skip',
+		transaction: { gaxOptions: { timeout: 100 }, commitGaxOptions: { timeout: 200 } },
+		onSkip: (skip: DatastoreTypedNumberMigrationSkip) => {
+			const reason: DatastoreTypedNumberMigrationSkipReason = skip.reason;
+			const keyKind: string = skip.key.path[0].kind;
+			void reason;
+			void keyKind;
+		}
+	};
+	const datastoreTypedNumberMigrationReport: Promise<DatastoreTypedNumberMigrationReport> =
+		migrateDatastoreTypedNumbers(datastoreTypedNumberMigrationOptions);
+	void datastoreTypedNumberMigrationReport.then((report) => {
+		const resumeCursor: string | undefined = report.cursor;
+		const conflicts: number = report.skipped.conflict;
+		void resumeCursor;
+		void conflicts;
+	});
 	const firestoreStoreTxOptions: StoreTransactionOptions = { native: firestoreNativeOptions };
 	const parentKey = datastoreKey('type_parent_record', 1);
 	const childKey: DatastoreKey = datastoreKey('type_projection_record', 2, { parent: parentKey });
@@ -248,6 +277,15 @@ async function projectionTypes() {
 		// @ts-expect-error Applying a Datastore ID repair manifest requires an approved digest string
 		confirm: false
 	});
+
+	// @ts-expect-error A Datastore typed number migration names its mode
+	migrateDatastoreTypedNumbers({ client: {}, model: context.meta(TypeProjectionRecord) });
+
+	// @ts-expect-error Datastore typed number migration modes are a closed union
+	migrateDatastoreTypedNumbers({ ...datastoreTypedNumberMigrationOptions, mode: 'write' });
+
+	// @ts-expect-error A Datastore typed number migration retries conflicts itself
+	migrateDatastoreTypedNumbers({ ...datastoreTypedNumberMigrationOptions, transaction: { maxAttempts: 2 } });
 
 	// @ts-expect-error Datastore model transaction helper chooses the model store
 	datastoreModelTransactionOptions({ store: 'default' });

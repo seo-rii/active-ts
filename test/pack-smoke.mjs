@@ -138,9 +138,10 @@ const PUBLIC_SUBPATH_SMOKE_EXPORTS = {
 		'datastoreStoreTransactionOptions',
 		'datastoreTransactionOptions',
 		'inventoryDatastoreIds',
-		'isDatastoreInt64Id'
+		'isDatastoreInt64Id',
+		'migrateDatastoreTypedNumbers'
 	],
-	'./adapters/store/datastore-injected': ['createDatastoreStoreAdapter', 'createDatastoreNamespaceStoreFactory', 'inventoryDatastoreIds', 'DatastoreBulkMutationError'],
+	'./adapters/store/datastore-injected': ['createDatastoreStoreAdapter', 'createDatastoreNamespaceStoreFactory', 'inventoryDatastoreIds', 'migrateDatastoreTypedNumbers', 'DatastoreBulkMutationError'],
 	'./adapters/store/firestore': ['createFirestoreStoreAdapter'],
 	'./adapters/store/memory': ['MemoryStoreAdapter'],
 	'./adapters/store/mongodb': ['createMongoStoreAdapter'],
@@ -386,6 +387,7 @@ import {
 	datastoreTransactionOptions,
 	inventoryDatastoreIds,
 	isDatastoreInt64Id as isDatastoreSubpathInt64Id,
+	migrateDatastoreTypedNumbers,
 	type DatastoreBulkDeleteEntry,
 	type DatastoreBulkMutationOptions,
 	type DatastoreBulkMutationRange,
@@ -410,7 +412,12 @@ import {
 	type DatastoreStoreTransactionOptions,
 	type DatastoreTransactionOptions,
 	type DatastoreTransactionNativeOptions,
-	type DatastoreTypedNumberEncoding
+	type DatastoreTypedNumberEncoding,
+	type DatastoreTypedNumberMigrationMode,
+	type DatastoreTypedNumberMigrationOptions,
+	type DatastoreTypedNumberMigrationReport,
+	type DatastoreTypedNumberMigrationSkip,
+	type DatastoreTypedNumberMigrationSkipReason
 } from 'active-ts/adapters/store/datastore';
 import type { FirestoreStoreOptions, FirestoreTransactionNativeOptions } from 'active-ts/adapters/store/firestore';
 import { createRedisValkeyCacheAdapter, type RedisValkeyOptions } from 'active-ts/adapters/cache/redis-valkey';
@@ -770,6 +777,24 @@ const datastoreRepairApplyPromise: Promise<DatastoreIdRepairApplyReport> =
 	applyDatastoreIdRepairManifest(datastoreRepairApplyOptions);
 void datastoreRepairApplyPromise;
 void datastoreRepairDescendantPolicy;
+const datastoreTypedNumberMigrationMode: DatastoreTypedNumberMigrationMode = 'dry-run';
+const datastoreTypedNumberMigrationOptions = {
+	client: {},
+	model: packedCommentMeta,
+	mode: datastoreTypedNumberMigrationMode,
+	limit: 1000,
+	unsafeIntegers: 'skip',
+	transaction: { commitGaxOptions: { timeout: 2000 } },
+	onSkip: (skip: DatastoreTypedNumberMigrationSkip) => {
+		const reason: DatastoreTypedNumberMigrationSkipReason = skip.reason;
+		void reason;
+	}
+} satisfies DatastoreTypedNumberMigrationOptions;
+const datastoreTypedNumberMigrationPromise: Promise<DatastoreTypedNumberMigrationReport> =
+	migrateDatastoreTypedNumbers(datastoreTypedNumberMigrationOptions);
+void datastoreTypedNumberMigrationPromise;
+// @ts-expect-error a migration names its mode.
+const invalidDatastoreTypedNumberMigrationOptions: DatastoreTypedNumberMigrationOptions = { client: {}, model: packedCommentMeta };
 const packedAncestorOptions = datastoreAncestorOptions(packedParentKey);
 const packedAncestorReadOptions: DatastoreAncestorReadOptions = packedAncestorOptions;
 const packedAncestorWriteOptions: DatastoreAncestorWriteOptions = packedAncestorOptions;
@@ -975,9 +1000,13 @@ import {
   datastoreInt64Id as datastoreSubpathInt64Id,
   datastoreInt64IdValue as datastoreSubpathInt64IdValue,
   inventoryDatastoreIds,
-  isDatastoreInt64Id as isDatastoreSubpathInt64Id
+  isDatastoreInt64Id as isDatastoreSubpathInt64Id,
+  migrateDatastoreTypedNumbers
 } from 'active-ts/adapters/store/datastore';
-import { DatastoreBulkMutationError as InjectedDatastoreBulkMutationError } from 'active-ts/adapters/store/datastore-injected';
+import {
+  DatastoreBulkMutationError as InjectedDatastoreBulkMutationError,
+  migrateDatastoreTypedNumbers as injectedMigrateDatastoreTypedNumbers
+} from 'active-ts/adapters/store/datastore-injected';
 import { createPostgresStoreAdapter } from 'active-ts/adapters/store/postgresql';
 import { createSqliteStoreAdapter } from 'active-ts/adapters/store/sqlite';
 import { createRedisValkeyCacheAdapter } from 'active-ts/adapters/cache/redis-valkey';
@@ -1168,6 +1197,29 @@ assert.equal(packedRepairManifest.format, 'active-ts/datastore-id-repair');
 assert.equal(packedRepairManifest.operations.length, 0);
 assert.equal(Object.hasOwn(packedRepairManifest, 'namespace'), false);
 assert.match(packedRepairManifest.digest, /^sha256:[0-9a-f]{64}$/);
+for (const migrate of [migrateDatastoreTypedNumbers, injectedMigrateDatastoreTypedNumbers]) {
+  const packedMigration = await migrate({
+    client: {
+      createQuery: () => packedDatastoreQuery,
+      runQuery: async () => [[], { moreResults: 'NO_MORE_RESULTS' }]
+    },
+    keySymbol: Symbol('packed-migration-key'),
+    model: commentMeta,
+    mode: 'dry-run'
+  });
+  assert.deepEqual(packedMigration, {
+    kind: 'packed_comment',
+    mode: 'dry-run',
+    fields: ['updatedAt'],
+    scanned: 0,
+    pages: 1,
+    needsMigration: 0,
+    alreadyMigrated: 0,
+    migrated: 0,
+    skipped: { 'unsafe-integer': 0, conflict: 0, changed: 0 },
+    done: true
+  });
+}
 assert.equal(injectedDatastoreStore.kind, 'datastore');
 assert.equal(injectedDatastoreStore.datastoreNamespace, 'packed');
 assert.equal(injectedDatastoreStore.datastoreProjectId, 'packed-project');

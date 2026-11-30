@@ -91,6 +91,11 @@ import { validateDatastoreUnindexedMetadata } from '../../core/model-metadata-in
 import { DatastoreBulkMutationError } from './datastore-bulk-error.js';
 export { DatastoreBulkMutationError, type DatastoreBulkMutationRange } from './datastore-bulk-error.js';
 import {
+	runDatastoreTypedNumberMigration,
+	type DatastoreTypedNumberMigrationOptions,
+	type DatastoreTypedNumberMigrationReport
+} from './datastore-typed-number-migration.js';
+import {
 	assertDatastoreQueryLimits,
 	assertGoogleMinMaxInequalityOrder,
 	assertGoogleInequalitySortOrder,
@@ -155,7 +160,8 @@ export type DatastoreGaxOptionsProvider = (
  * other numbers are doubles, and Datastore orders every integer below every
  * double. `'double'` stores and queries every such value as a double, so
  * native filters, sorts, min/max and cursors compare them numerically; rewrite
- * existing entities before enabling it on a populated kind.
+ * existing entities with `migrateDatastoreTypedNumbers()` before enabling it on
+ * a populated kind.
  */
 export type DatastoreTypedNumberEncoding = 'sdk' | 'double';
 
@@ -288,6 +294,13 @@ export type {
 	DatastoreIdRepairPlanOptions,
 	DatastoreIdRepairPolicy
 } from './datastore-id-repair.js';
+export type {
+	DatastoreTypedNumberMigrationMode,
+	DatastoreTypedNumberMigrationOptions,
+	DatastoreTypedNumberMigrationReport,
+	DatastoreTypedNumberMigrationSkip,
+	DatastoreTypedNumberMigrationSkipReason
+} from './datastore-typed-number-migration.js';
 export type DatastoreTransactionNativeOptions = {
 	gaxOptions?: Record<string, unknown>;
 	commitGaxOptions?: Record<string, unknown>;
@@ -441,6 +454,32 @@ export async function inventoryDatastoreIds(
 		scanned,
 		pages,
 		counts: Object.freeze({ ...counts })
+	});
+}
+
+/**
+ * Rewrites the entities of a model's kind so every number at a
+ * `fieldType(path, 'number')` path is stored as a double, which makes a
+ * populated kind ready for `typedNumbers: 'double'`. `mode: 'dry-run'` only
+ * reports; `mode: 'apply'` rewrites each entity in its own transaction.
+ */
+export function migrateDatastoreTypedNumbers(
+	options: DatastoreTypedNumberMigrationOptions,
+	loadSdk?: DatastoreSdkLoader
+): Promise<DatastoreTypedNumberMigrationReport> {
+	// A migrated entity must be what this adapter writes with typedNumbers:
+	// 'double', so the helper takes the kind, the index exclusions and the typed
+	// number traversal from the adapter.
+	return runDatastoreTypedNumberMigration(options, {
+		kindName: datastoreKindName,
+		excludeFromIndexes: datastoreExcludeFromIndexes,
+		mapTypedNumberFields: mapDatastoreTypedNumberFields,
+		entityKey: (entity, keySymbol, kind, namespace, context) => ({
+			key: datastoreIdInventoryKey(entity, keySymbol, kind, namespace, context).key,
+			sdkKey: datastoreEntityKey(entity, keySymbol)
+		}),
+		resolveKeySymbol: () => resolveDatastoreKeySymbol(loadSdk),
+		isAbortedError: isDatastoreAbortedError
 	});
 }
 
@@ -770,25 +809,36 @@ function encodeDatastoreTypedNumberFields(
 	data: unknown,
 	double: (value: number) => unknown
 ): unknown {
-	let encoded = data;
-	for (const [field, type] of MAP_ENTRIES.call(model.fieldTypes) as Iterable<[string, FieldType]>) {
-		if (type !== 'number') continue;
-		encoded = encodeDatastoreNumbersAtPath(encoded, field.split('.'), 0, double);
-	}
-	return encoded;
+	return mapDatastoreTypedNumberFields(model, data, (value) => typeof value === 'number' ? double(value) : value);
 }
 
-function encodeDatastoreNumbersAtPath(
+// Maps the value at every fieldType(path, 'number') path and each array
+// element along it. The typed number migration walks stored entities with the
+// same traversal, so it converts exactly the values the adapter would encode.
+function mapDatastoreTypedNumberFields(
+	model: ResolvedModelMeta,
+	data: unknown,
+	map: (value: unknown, field: string) => unknown
+): unknown {
+	let mapped = data;
+	for (const [field, type] of MAP_ENTRIES.call(model.fieldTypes) as Iterable<[string, FieldType]>) {
+		if (type !== 'number') continue;
+		mapped = mapDatastoreValuesAtPath(mapped, field.split('.'), 0, (value) => map(value, field));
+	}
+	return mapped;
+}
+
+function mapDatastoreValuesAtPath(
 	value: unknown,
 	path: string[],
 	depth: number,
-	double: (value: number) => unknown
+	map: (value: unknown) => unknown
 ): unknown {
 	if (Array.isArray(value)) {
 		let copy: unknown[] | undefined;
 		for (let index = 0; index < value.length; index++) {
 			const item = value[index];
-			const encoded = encodeDatastoreNumbersAtPath(item, path, depth, double);
+			const encoded = mapDatastoreValuesAtPath(item, path, depth, map);
 			if (encoded === item && copy === undefined) continue;
 			if (copy === undefined) {
 				copy = [];
@@ -798,13 +848,13 @@ function encodeDatastoreNumbersAtPath(
 		}
 		return copy ?? value;
 	}
-	if (depth === path.length) return typeof value === 'number' ? double(value) : value;
+	if (depth === path.length) return map(value);
 	if (!value || typeof value !== 'object' || !isPlainDatastoreRecord(value)) return value;
 	const record = value as Record<string, unknown>;
 	const key = path[depth];
 	if (!Object.prototype.hasOwnProperty.call(record, key)) return value;
 	const item = record[key];
-	const encoded = encodeDatastoreNumbersAtPath(item, path, depth + 1, double);
+	const encoded = mapDatastoreValuesAtPath(item, path, depth + 1, map);
 	if (encoded === item) return value;
 	const copy: Record<string, unknown> = {};
 	const keys = Object.keys(record);
