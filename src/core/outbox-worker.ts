@@ -165,7 +165,7 @@ export async function runSearchSyncWorker<TOutbox extends OutboxAdapter = Outbox
 			continue;
 		}
 		try {
-			event = sanitizeOutboxEvent(rawEvent, { requireModelId: true });
+			event = sanitizeOutboxEvent(rawEvent, { requireModelId: false });
 			events[index] = event;
 			identitySnapshot = snapshotOutboxDeliveryIdentity(event, index);
 			const orderKeys = outboxEntityOrderCheckKeys(event);
@@ -176,6 +176,9 @@ export async function runSearchSyncWorker<TOutbox extends OutboxAdapter = Outbox
 			if (!(await ensureSearchSyncLeaseCurrent(activeOptions.outbox, event, usesLease))) {
 				blockOutboxEntityOrderKeys(blockedEntityKeys, outboxEntityOrderBlockKeys(event));
 				continue;
+			}
+			if (event.modelId === undefined) {
+				throw new ActiveTsConfigurationError(`Outbox event "${event.id}" is missing modelId.`);
 			}
 			const model = MAP_GET.call(modelByName, event.model) as ModelConstructor | undefined;
 			if (!model) {
