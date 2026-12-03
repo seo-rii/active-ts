@@ -73,6 +73,7 @@ import {
 	CONTEXT_BOUND_SEARCH_DATASTORE_NAMESPACE,
 	CONTEXT_BOUND_SEARCH_DATASTORE_SCOPE,
 	datastoreSearchHitDocumentIdentityOrForced,
+	markNativeSearchAdapter,
 	markSearchAdapterSource,
 	markSearchDocumentIdentity,
 	nativeSearchSourceStore,
@@ -2937,11 +2938,14 @@ export class ActiveContext {
 								SET_FOR_EACH.call(state.modelInstances, (value: object) => {
 									SET_ADD.call(parentState.modelInstances, value);
 								});
-								// Preserve uncertain writes for root-outcome cache cleanup, without commit tasks.
+								// Preserve uncertain writes for both root-outcome cache cleanup and commit invalidation,
+								// without propagating non-invalidation commit tasks.
 								MAP_FOR_EACH.call(
 									state.cacheInvalidations,
 									(invalidation: { meta: ResolvedModelMeta; id: EntityId; task: DeferredTask }, key: string) => {
-										if (!mapHas(parentState.cacheInvalidations, key)) mapSet(parentState.cacheInvalidations, key, invalidation);
+										if (mapHas(parentState.cacheInvalidations, key)) return;
+										mapSet(parentState.cacheInvalidations, key, invalidation);
+										parentState.internalAfterCommit.push(invalidation.task);
 									}
 								);
 								SET_FOR_EACH.call(state.dirtyCacheKeys, (key: string) => {
@@ -4949,7 +4953,9 @@ function createTransactionScopedCacheAdapter(adapter: CacheAdapter, routeName: s
 }
 
 function createTransactionScopedSearchAdapter(adapter: SearchAdapter, routeName: string): SearchAdapter {
-	const allowSearch = nativeSearchSourceStore(adapter) !== undefined || isUnboundTransactionNativeSearchAdapter(adapter);
+	const nativeSourceStore = nativeSearchSourceStore(adapter);
+	const unboundNative = isUnboundTransactionNativeSearchAdapter(adapter);
+	const allowSearch = nativeSourceStore !== undefined || unboundNative;
 	const nativeStoreRoute = transactionNativeSearchStoreRoute(adapter);
 	const rejectSearchRead = async () => {
 		throw new ActiveTsConfigurationError(
@@ -5013,6 +5019,27 @@ function createTransactionScopedSearchAdapter(adapter: SearchAdapter, routeName:
 		enumerable: false,
 		configurable: false
 	});
+	markSearchAdapterSource(scopedSearch, adapter);
+	if (nativeStoreRoute !== undefined) {
+		markTransactionNativeSearchStoreRoute(scopedSearch, nativeStoreRoute);
+	}
+	if (unboundNative) {
+		defineDataProperty(scopedSearch, UNBOUND_TRANSACTION_NATIVE_SEARCH_ADAPTER, true, {
+			enumerable: false,
+			configurable: false
+		});
+	}
+	if (nativeSourceStore !== undefined) {
+		markNativeSearchAdapter(scopedSearch, nativeSourceStore, (store) => {
+			const rebound = rebindNativeSearchAdapter(adapter, store);
+			if (!rebound) {
+				throw new ActiveTsConfigurationError(
+					`Search adapter "${routeName}" cannot be rebound for transaction-scoped native search.`
+				);
+			}
+			return rebound;
+		});
+	}
 	return scopedSearch;
 }
 

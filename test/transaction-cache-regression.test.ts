@@ -46,7 +46,12 @@ import {
 	createCloseGuardedStoreAdapter,
 	createTransactionOperationTracker
 } from '../src/core/store-options.js';
-import { inheritTransactionRollbackObservation } from '../src/core/error-classification.js';
+import {
+	clearSavepointRollbackUnconfirmed,
+	inheritTransactionRollbackObservation,
+	markSavepointRollbackUnconfirmed,
+	savepointRollbackUnconfirmed
+} from '../src/core/error-classification.js';
 
 type TransactionCacheData = {
 	id: number;
@@ -6105,3 +6110,287 @@ for (const outcome of ['commit-unknown', 'abort-unknown'] as const) {
 		assert.equal(fixture.calls.length, calls);
 	});
 }
+
+test('savepointRollbackUnconfirmed tracks frozen errors and survives revoked proxies', async () => {
+	const frozenError = Object.freeze(new Error('frozen unconfirmed savepoint rollback'));
+	assert.equal(savepointRollbackUnconfirmed(frozenError), false);
+	assert.equal(markSavepointRollbackUnconfirmed(frozenError), frozenError);
+	assert.equal(savepointRollbackUnconfirmed(frozenError), true);
+	assert.equal(clearSavepointRollbackUnconfirmed(frozenError), frozenError);
+	assert.equal(savepointRollbackUnconfirmed(frozenError), false);
+
+	const nonExtensible = Object.preventExtensions({ message: 'non-extensible' });
+	markSavepointRollbackUnconfirmed(nonExtensible);
+	assert.equal(savepointRollbackUnconfirmed(nonExtensible), true);
+	clearSavepointRollbackUnconfirmed(nonExtensible);
+	assert.equal(savepointRollbackUnconfirmed(nonExtensible), false);
+
+	const revocable = Proxy.revocable(new Error('revoked savepoint error'), {});
+	revocable.revoke();
+	assert.equal(savepointRollbackUnconfirmed(revocable.proxy), false);
+	assert.equal(markSavepointRollbackUnconfirmed(revocable.proxy), revocable.proxy);
+	assert.equal(savepointRollbackUnconfirmed(revocable.proxy), true);
+	assert.equal(clearSavepointRollbackUnconfirmed(revocable.proxy), revocable.proxy);
+	assert.equal(savepointRollbackUnconfirmed(revocable.proxy), false);
+
+	const hostileProxy = new Proxy(
+		{},
+		{
+			getOwnPropertyDescriptor() {
+				throw new Error('hostile descriptor trap');
+			},
+			defineProperty() {
+				throw new Error('hostile define trap');
+			}
+		}
+	);
+	assert.equal(savepointRollbackUnconfirmed(hostileProxy), false);
+	assert.equal(markSavepointRollbackUnconfirmed(hostileProxy), hostileProxy);
+	assert.equal(savepointRollbackUnconfirmed(hostileProxy), true);
+	assert.equal(clearSavepointRollbackUnconfirmed(hostileProxy), hostileProxy);
+	assert.equal(savepointRollbackUnconfirmed(hostileProxy), false);
+
+	const store = new MemoryStoreAdapter();
+	const context = createActiveTs({ stores: { default: store } });
+	const events: string[] = [];
+	const thrownRevocable = Proxy.revocable(new Error('revoked callback failure'), {});
+	thrownRevocable.revoke();
+
+	await context.transaction(async (tx) => {
+		const TxRecord = TransactionNoCacheRecord.use(tx) as unknown as typeof TransactionNoCacheRecord;
+		let caught: unknown;
+		try {
+			await tx.transaction(
+				async (child) => {
+					await child.afterRollback(() => {
+						events.push('child-afterRollback');
+					});
+					await TransactionNoCacheRecord.use(child).create({ id: 9101, value: 'rolled-back' });
+					throw thrownRevocable.proxy;
+				},
+				{ join: 'savepoint' }
+			);
+			assert.fail('expected savepoint to reject with revoked proxy');
+		} catch (error) {
+			caught = error;
+		}
+		assert.equal(caught, thrownRevocable.proxy);
+		await TxRecord.create({ id: 9102, value: 'committed' });
+	});
+
+	assert.deepEqual(events, ['child-afterRollback']);
+	assert.deepEqual(store.dump('transaction_no_cache_record'), [{ id: 9102, value: 'committed' }]);
+});
+
+test('unconfirmed savepoint rollbacks preserve commit cache invalidation tasks without leaking other commit hooks', async () => {
+	const frozenFailure = Object.freeze(new Error('frozen unconfirmed savepoint rollback'));
+	const events: string[] = [];
+	const { backing, store } = createMalformedMemorySavepointStore(
+		'frozen-unconfirmed-savepoint-commit-memory',
+		(tx) => async <T>(outerCallback: (child: StoreAdapter) => Promise<T>) =>
+			await tx.savepoint!(async (outerTx) =>
+				await outerCallback({
+					...outerTx,
+					capabilities: { ...(outerTx.capabilities ?? {}), transaction: false, savepoint: true },
+					savepoint: async <U>(innerCallback: (grandchild: StoreAdapter) => Promise<U>) => {
+						try {
+							return await innerCallback(outerTx);
+						} catch {
+							throw markSavepointRollbackUnconfirmed(frozenFailure);
+						}
+					}
+				})
+			)
+	);
+	const cache = new MemoryCacheAdapter();
+	const outbox = new MemoryOutboxAdapter();
+	const context = createActiveTs({
+		stores: { default: store },
+		caches: { default: cache },
+		plugins: [createOutboxPlugin({ outbox, includeData: true })]
+	});
+	const Record = TransactionCacheRecord.use(context) as unknown as typeof TransactionCacheRecord;
+	await backing.seed('transaction_cache_record', [
+		{ id: 9201, value: 'before-1' },
+		{ id: 9202, value: 'before-2' },
+		{ id: 9203, value: 'before-3' }
+	]);
+	for (const id of [9201, 9202, 9203]) await Record.find(id).load();
+	assert.equal(Object.keys(cache.snapshot()).length, 3);
+
+	await context.transaction(async (tx) => {
+		await tx.transaction(
+			async (outer) => {
+				await assert.rejects(
+					() =>
+						outer.transaction(
+							async (inner) => {
+								await inner.afterCommit(() => {
+									events.push('inner-afterCommit');
+								});
+								await inner.afterCommitInternal(() => {
+									events.push('inner-afterCommitInternal');
+								});
+								await inner.afterRollback(() => {
+									events.push('inner-afterRollback');
+								});
+								await TransactionCacheRecord.use(inner).update(9201, { value: 'inner-1' });
+								await TransactionCacheRecord.use(inner).update(9202, { value: 'inner-2' });
+								throw new Error('trigger unconfirmed savepoint rollback');
+							},
+							{ join: 'savepoint' }
+						),
+					(error: unknown) => error === frozenFailure
+				);
+				// Updating the same key after an unconfirmed savepoint rollback must not drop its commit invalidation.
+				await TransactionCacheRecord.use(outer).update(9201, { value: 'outer-1' });
+			},
+			{ join: 'savepoint' }
+		);
+	});
+
+	assert.deepEqual(events, []);
+	assert.equal(cache.stats.deleteMany, 2);
+	assert.deepEqual(Object.keys(cache.snapshot()), ['transaction_cache_record:number:9203']);
+	assert.equal((await Record.find(9201).load())?.data.value, 'outer-1');
+	assert.equal((await Record.find(9202).load())?.data.value, 'inner-2');
+	assert.equal((await Record.find(9203).load())?.data.value, 'before-3');
+	// Only the outer update's outbox event should be published; failed inner savepoint commit hooks must not leak.
+	const outboxRecords = await outbox.list();
+	assert.deepEqual(
+		outboxRecords.map((entry) => [entry.modelId, entry.data?.value]),
+		[[9201, 'outer-1']]
+	);
+});
+
+test('native search adapters rebind cleanly inside savepoints and nested savepoints', async () => {
+	const store = new MemoryStoreAdapter();
+	const context = createActiveTs({
+		stores: { default: store },
+		search: { native: createNativeSearchAdapter(store) },
+		defaultSearch: 'native'
+	});
+	const Record = TransactionNativeSearchRecord.use(context) as unknown as typeof TransactionNativeSearchRecord;
+	const retainedSearch = context.searchAdapter('native');
+	await Record.create({ id: 9301, value: 'root needle' });
+
+	await context.transaction(async (tx) => {
+		const TxRecord = TransactionNativeSearchRecord.use(tx) as unknown as typeof TransactionNativeSearchRecord;
+		await TxRecord.create({ id: 9302, value: 'tx needle' });
+
+		await assert.rejects(
+			() =>
+				tx.transaction(
+					async (sp) => {
+						const SpRecord = TransactionNativeSearchRecord.use(sp) as unknown as typeof TransactionNativeSearchRecord;
+						await SpRecord.create({ id: 9303, value: 'savepoint needle' });
+
+						const spResult = await SpRecord.search('needle').load();
+						assert.deepEqual(spResult.list.map((item) => item.data.id).sort(), [9301, 9302, 9303]);
+						const retainedResult = await retainedSearch.search(
+							sp.meta(TransactionNativeSearchRecord),
+							'needle',
+							{}
+						);
+						assert.deepEqual(retainedResult.list.map((item: any) => item.id).sort(), [9301, 9302, 9303]);
+						const scopedAdapterResult = await sp.searchAdapter('native').search(
+							sp.meta(TransactionNativeSearchRecord),
+							'needle',
+							{}
+						);
+						assert.deepEqual(scopedAdapterResult.list.map((item: any) => item.id).sort(), [9301, 9302, 9303]);
+
+						await assert.rejects(
+							() =>
+								sp.transaction(
+									async (nested) => {
+										const NestedRecord = TransactionNativeSearchRecord.use(
+											nested
+										) as unknown as typeof TransactionNativeSearchRecord;
+										await NestedRecord.create({ id: 9304, value: 'nested needle' });
+										const nestedResult = await NestedRecord.search('needle').load();
+										assert.deepEqual(
+											nestedResult.list.map((item) => item.data.id).sort(),
+											[9301, 9302, 9303, 9304]
+										);
+										throw new Error('rollback nested savepoint');
+									},
+									{ join: 'savepoint' }
+								),
+							/rollback nested savepoint/
+						);
+
+						const afterNestedResult = await SpRecord.search('needle').load();
+						assert.deepEqual(afterNestedResult.list.map((item) => item.data.id).sort(), [9301, 9302, 9303]);
+						throw new Error('rollback outer savepoint');
+					},
+					{ join: 'savepoint' }
+				),
+			/rollback outer savepoint/
+		);
+
+		const afterSpResult = await TxRecord.search('needle').load();
+		assert.deepEqual(afterSpResult.list.map((item) => item.data.id).sort(), [9301, 9302]);
+		assert.equal(store.stats.query, 0);
+	});
+
+	assert.deepEqual(
+		(await Record.search('needle').load()).list.map((item) => item.data.id).sort(),
+		[9301, 9302]
+	);
+});
+
+test('native search middleware and routing guards are preserved inside savepoints', async () => {
+	const store = new MemoryStoreAdapter();
+	let middlewareSearchCalls = 0;
+	const wrappedNative = createSearchMiddlewareAdapter(createNativeSearchAdapter(store), [
+		async (operation, next) => {
+			if (operation.operation === 'search') middlewareSearchCalls++;
+			return await next();
+		}
+	]);
+	const replica = new MemoryStoreAdapter();
+	const externalStore = new MemoryStoreAdapter();
+	const memorySearch = new MemorySearchAdapter();
+	const context = createActiveTs({
+		stores: { default: store, replica },
+		search: {
+			native: wrappedNative,
+			replicaNative: createNativeSearchAdapter(replica),
+			externalNative: createNativeSearchAdapter(externalStore),
+			memory: memorySearch
+		},
+		defaultSearch: 'native'
+	});
+
+	await context.transaction(async (tx) => {
+		await tx.transaction(
+			async (sp) => {
+				const SpRecord = TransactionNativeSearchRecord.use(sp) as unknown as typeof TransactionNativeSearchRecord;
+				await SpRecord.create({ id: 9311, value: 'middleware savepoint needle' });
+				const result = await SpRecord.search('needle').load();
+				assert.deepEqual(result.list.map((item) => item.data.id), [9311]);
+				assert.equal(middlewareSearchCalls, 1);
+				assert.equal(store.stats.query, 0);
+
+				await assert.rejects(
+					() => sp.searchAdapter('replicaNative').search(sp.meta(TransactionNativeSearchRecord), 'needle', {}),
+					/Cannot route transaction native searches for store "default" to store "replica"/
+				);
+				assert.equal(replica.stats.query, 0);
+
+				await assert.rejects(
+					() => sp.searchAdapter('externalNative').search(sp.meta(TransactionNativeSearchRecord), 'needle', {}),
+					/not registered in this transaction context/
+				);
+				assert.equal(externalStore.stats.query, 0);
+
+				await assert.rejects(
+					() => sp.searchAdapter('memory').search(sp.meta(TransactionMemorySearchRecord), 'needle', {}),
+					/Search adapter "memory" cannot be read inside a transaction/
+				);
+			},
+			{ join: 'savepoint' }
+		);
+	});
+});
