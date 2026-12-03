@@ -8,6 +8,7 @@ import {
 	MemoryOutboxAdapter,
 	MemorySearchAdapter,
 	MemoryStoreAdapter,
+	StoreOutboxAdapter,
 	createActiveTs,
 	createOutboxPlugin,
 	createSearchMiddlewareAdapter,
@@ -3744,4 +3745,159 @@ test('search sync does not duplicate listed events when drain rejects without re
 	);
 	assert.equal(requeueCalls, 0);
 	assert.deepEqual(events.map((queued) => queued.id), ['failed-drain-still-queued']);
+});
+
+test('search sync retries and dead-letters modelId-less events in store and memory outboxes', async () => {
+	const storeContext = createActiveTs({ stores: { default: new MemoryStoreAdapter() } });
+	const storeOutbox = new StoreOutboxAdapter({ context: storeContext });
+	const storeSearch = new MemorySearchAdapter();
+	await storeOutbox.append({
+		id: 'store-missing-model-id',
+		model: 'outbox_search_regression_doc',
+		operation: 'delete',
+		createdAt: '2026-05-13T00:00:00.000Z'
+	});
+	await storeOutbox.append({
+		id: 'store-valid-after-missing-id',
+		model: 'outbox_search_regression_doc',
+		modelId: 910,
+		operation: 'create',
+		data: { id: 910, title: 'unblocked store doc' },
+		createdAt: '2026-05-13T00:00:01.000Z'
+	});
+
+	for (let attempt = 1; attempt <= 2; attempt++) {
+		await assert.rejects(
+			() => runSearchSyncWorker({
+				outbox: storeOutbox,
+				search: storeSearch,
+				models: [OutboxSearchDoc],
+				context: storeContext,
+				batchSize: 1,
+				maxAttempts: 3,
+				retryDelayMs: 0
+			}),
+			(error: unknown) => {
+				assert.equal(error instanceof AggregateError, false);
+				assert.match((error as Error).message, /missing modelId/);
+				return true;
+			}
+		);
+		const pending = await storeOutbox.list();
+		assert.equal(pending[0].id, 'store-missing-model-id');
+		assert.equal(pending[0].deliveryAttempts, attempt);
+		assert.equal(pending[0].leaseToken, undefined);
+	}
+	await assert.rejects(
+		() => runSearchSyncWorker({
+			outbox: storeOutbox,
+			search: storeSearch,
+			models: [OutboxSearchDoc],
+			context: storeContext,
+			batchSize: 1,
+			maxAttempts: 3,
+			retryDelayMs: 0
+		}),
+		(error: unknown) => {
+			assert.equal(error instanceof AggregateError, false);
+			assert.match((error as Error).message, /missing modelId/);
+			return true;
+		}
+	);
+	assert.deepEqual((await storeOutbox.list()).map((event) => event.id), ['store-valid-after-missing-id']);
+	const [storeDeadLetter] = await storeOutbox.listDeadLetters();
+	assert.equal(storeDeadLetter.id, 'store-missing-model-id');
+	assert.equal(storeDeadLetter.deliveryAttempts, 3);
+	assert.equal(storeDeadLetter.modelId, undefined);
+	assert.match(storeDeadLetter.lastDeliveryError!, /missing modelId/);
+	assert.equal(await runSearchSyncWorker({
+		outbox: storeOutbox,
+		search: storeSearch,
+		models: [OutboxSearchDoc],
+		context: storeContext,
+		batchSize: 1,
+		maxAttempts: 3,
+		retryDelayMs: 0
+	}), 1);
+	assert.deepEqual(await storeOutbox.list(), []);
+	assert.deepEqual(
+		(await storeSearch.search(storeContext.meta(OutboxSearchDoc), 'unblocked store', {})).list.map((row) => row.id),
+		[910]
+	);
+
+	const memoryOutbox = new MemoryOutboxAdapter();
+	const memorySearch = new MemorySearchAdapter();
+	const memoryContext = createActiveTs({ stores: { default: new MemoryStoreAdapter() } });
+	await memoryOutbox.append({
+		id: 'memory-missing-model-id',
+		model: 'outbox_search_regression_doc',
+		operation: 'delete',
+		createdAt: '2026-05-13T00:00:00.000Z'
+	});
+	await memoryOutbox.append({
+		id: 'memory-valid-after-missing-id',
+		model: 'outbox_search_regression_doc',
+		modelId: 911,
+		operation: 'create',
+		data: { id: 911, title: 'unblocked memory doc' },
+		createdAt: '2026-05-13T00:00:01.000Z'
+	});
+
+	for (let attempt = 1; attempt <= 2; attempt++) {
+		await assert.rejects(
+			() => runSearchSyncWorker({
+				outbox: memoryOutbox,
+				search: memorySearch,
+				models: [OutboxSearchDoc],
+				context: memoryContext,
+				batchSize: 1,
+				maxAttempts: 3,
+				retryDelayMs: 0
+			}),
+			(error: unknown) => {
+				assert.equal(error instanceof AggregateError, false);
+				assert.match((error as Error).message, /missing modelId/);
+				return true;
+			}
+		);
+		const pending = await memoryOutbox.list();
+		assert.equal(pending[0].id, 'memory-missing-model-id');
+		assert.equal(pending[0].deliveryAttempts, attempt);
+	}
+	await assert.rejects(
+		() => runSearchSyncWorker({
+			outbox: memoryOutbox,
+			search: memorySearch,
+			models: [OutboxSearchDoc],
+			context: memoryContext,
+			batchSize: 1,
+			maxAttempts: 3,
+			retryDelayMs: 0
+		}),
+		(error: unknown) => {
+			assert.equal(error instanceof AggregateError, false);
+			assert.match((error as Error).message, /missing modelId/);
+			return true;
+		}
+	);
+	assert.deepEqual((await memoryOutbox.list()).map((event) => event.id), ['memory-valid-after-missing-id']);
+	const [memoryDeadLetter] = await memoryOutbox.listDeadLetters();
+	assert.equal(memoryDeadLetter.id, 'memory-missing-model-id');
+	assert.equal(memoryDeadLetter.deliveryAttempts, 3);
+	assert.equal(memoryDeadLetter.modelId, undefined);
+	assert.match(memoryDeadLetter.lastDeliveryError!, /missing modelId/);
+	assert.equal(await runSearchSyncWorker({
+		outbox: memoryOutbox,
+		search: memorySearch,
+		models: [OutboxSearchDoc],
+		context: memoryContext,
+		batchSize: 1,
+		maxAttempts: 3,
+		retryDelayMs: 0
+	}), 1);
+	assert.deepEqual(await memoryOutbox.list(), []);
+	assert.deepEqual(
+		(await memorySearch.search(memoryContext.meta(OutboxSearchDoc), 'unblocked memory', {})).list.map((row) => row.id),
+		[911]
+	);
 });
