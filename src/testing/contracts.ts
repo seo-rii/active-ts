@@ -9,6 +9,7 @@ import {
 import { entityIdKey, valueFor } from '../core/query-utils.js';
 import { datastoreKey } from '../core/datastore-key.js';
 import { snapshotArrayInput } from '../core/array-input.js';
+import { cacheSupportsVersioning, normalizeCacheVersionedValues, normalizeCacheVersionedSetResult } from '../core/cache-versioning.js';
 import {
 	assertDenseArrayItems,
 	assertSafeCacheKey,
@@ -2183,12 +2184,14 @@ export async function runCacheAdapterContract(adapter: CacheAdapter) {
 		key('bad-option-hidden'),
 		key('bad-option-accessor'),
 		key('atomic-invalid'),
-		key('duplicate')
+		key('duplicate'),
+		key('versioned')
 	];
 
 	await adapter.deleteMany(cleanupKeys);
-	let contractError: unknown;
+	let contractError: { reason: unknown } | undefined;
 	try {
+		await checkVersionedCache(adapter, key('versioned'));
 		await adapter.setMany([
 			[key('a'), { nested: { value: 'alpha' } }],
 			[key('b'), null]
@@ -2272,22 +2275,51 @@ export async function runCacheAdapterContract(adapter: CacheAdapter) {
 		);
 		assert.deepEqual(await adapter.getMany([key('duplicate')]), [undefined]);
 	} catch (error) {
-		contractError = error;
+		contractError = { reason: error };
 	}
-	let cleanupError: unknown;
+	let cleanupError: { reason: unknown } | undefined;
 	try {
 		await adapter.deleteMany(cleanupKeys);
 	} catch (error) {
-		cleanupError = error;
+		cleanupError = { reason: error };
 	}
 	if (contractError && cleanupError) {
 		throw new AggregateError(
-			[contractError, cleanupError],
-			`Cache adapter contract failed and cleanup failed: ${safeErrorMessage(contractError)}`
+			[contractError.reason, cleanupError.reason],
+			`Cache adapter contract failed and cleanup failed: ${safeErrorMessage(contractError.reason)}`
 		);
 	}
-	if (contractError) throw contractError;
-	if (cleanupError) throw cleanupError;
+	if (contractError) throw contractError.reason;
+	if (cleanupError) throw cleanupError.reason;
+}
+
+async function checkVersionedCache(adapter: CacheAdapter, key: string) {
+	if (!cacheSupportsVersioning(adapter)) return;
+	const read = async () => normalizeCacheVersionedValues(
+		await adapter.getManyVersioned([key]), 1, 'Cache contract getManyVersioned'
+	)[0];
+	const write = async (version: string, value: string) => normalizeCacheVersionedSetResult(
+		await adapter.setManyVersioned([[key, value, version]]), 1, 'Cache contract setManyVersioned'
+	)[0];
+
+	const empty = await read();
+	assert.equal(empty.value, undefined);
+	assert.equal(await write(empty.version, 'first'), true, 'current version must permit a conditional fill');
+	const filled = await read();
+	assert.equal(filled.value, 'first');
+	assert.deepEqual(await adapter.getMany([key]), ['first']);
+	await adapter.invalidateMany([key]);
+	const invalidated = await read();
+	assert.equal(invalidated.value, undefined);
+	assert.notEqual(invalidated.version, filled.version, 'invalidation must rotate the version');
+	assert.equal(await write(filled.version, 'stale'), false, 'invalidation must reject stale fills');
+	assert.deepEqual(await adapter.getMany([key]), [undefined]);
+	assert.equal(await write(invalidated.version, 'fresh'), true);
+	const fresh = await read();
+	assert.equal(fresh.value, 'fresh');
+	await adapter.setMany([[key, 'replacement']]);
+	assert.equal(await write(fresh.version, 'stale'), false, 'ordinary writes must reject stale fills');
+	assert.equal((await read()).value, 'replacement');
 }
 
 export async function runSearchAdapterContract(
@@ -3698,6 +3730,16 @@ function validateCacheContractAdapter(adapter: unknown, context: string): CacheA
 		if (typeof testingAdapterMember(record, property) !== 'function') {
 			throw new ActiveTsConfigurationError(`${context}.${property} must be a function.`);
 		}
+	}
+	let versioned = 0;
+	for (const property of ['getManyVersioned', 'setManyVersioned', 'invalidateMany']) {
+		const method = testingAdapterMember(record, property);
+		if (method === undefined) continue;
+		if (typeof method !== 'function') throw new ActiveTsConfigurationError(`${context}.${property} must be a function.`);
+		versioned++;
+	}
+	if (versioned !== 0 && versioned !== 3) {
+		throw new ActiveTsConfigurationError(`${context} must provide getManyVersioned(), setManyVersioned(), and invalidateMany() together.`);
 	}
 	const codecKey = testingAdapterMember(record, 'codecKey');
 	if (codecKey !== undefined && typeof codecKey !== 'function') {

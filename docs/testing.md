@@ -289,6 +289,13 @@ backend integration and release workflows. To run it without external services:
 ACTIVE_TS_INTEGRATION_TARGETS=sqlite pnpm test:integration:backends
 ```
 
+`runCacheAdapterContract()` checks ordinary reads, writes, deletes, and expiry.
+Adapters advertising any versioning method must implement all three of
+`getManyVersioned()`, `setManyVersioned()`, and `invalidateMany()`. The contract
+checks conditional fills and rejects stale writes after invalidation or
+ordinary replacement. The Redis and Valkey integration tests also exercise
+cross-client visibility and token expiry.
+
 Redis and Valkey share `createRedisValkeyCacheAdapter()`, but run as separate
 integration targets against separate servers. To exercise a running Valkey
 instance independently:

@@ -78,6 +78,7 @@ type FunctionCachePersistentHit<TValue> = {
 };
 type FunctionCachePersistentRead<TValue> = {
 	hit?: FunctionCachePersistentHit<TValue>;
+	recoveryEpoch?: number;
 	version?: string;
 };
 type FunctionCacheWriteIntent =
@@ -167,7 +168,7 @@ export class ActiveFunctionCache<TInput, TValue> {
 		const capturedRuntime = this.captureRuntime();
 		const key = await this.keyFor(input);
 		const runtime = capturedRuntime();
-		const epoch = this.invalidationEpoch(key);
+		let epoch = this.invalidationEpoch(key);
 		const bypassCache = runtime.transactionContext?.isInTransaction() === true;
 		const flightScope = this.inFlightScope(runtime);
 		let publicationEpoch = this.publicationEpoch(key);
@@ -181,22 +182,21 @@ export class ActiveFunctionCache<TInput, TValue> {
 		}
 		if (!bypassCache && !getOptions.refresh && this.options.consistency !== 'distributed') {
 			const local = this.memoryGet(key, runtime, { allowStale: true });
-			if (local.found && !local.stale) {
+			if (local.found) {
 				const value = await this.cacheHitValue(key, local.value, runtime);
-				if (value !== undefined && this.invalidationEpochUnchanged(key, epoch)) {
-					this.stats.memoryHits++;
-					return value;
+				if (this.invalidationEpochUnchanged(key, epoch)) {
+					if (value !== undefined) {
+						this.stats.memoryHits++;
+						if (local.stale) void this.refreshInBackground(input, key, epoch, runtime);
+						return value;
+					}
+					if (this.publicationEpochUnchanged(key, publicationEpoch)) MAP_DELETE.call(this.memory, key);
+				} else if (runtime.adapter) {
+					// The hook outlived its entry. The persistent read has not started
+					// yet, so it can safely observe and fill the current generation.
+					epoch = this.invalidationEpoch(key);
+					publicationEpoch = this.publicationEpoch(key);
 				}
-				MAP_DELETE.call(this.memory, key);
-			}
-			if (local.found && local.stale) {
-				const value = await this.cacheHitValue(key, local.value, runtime);
-				if (value !== undefined && this.invalidationEpochUnchanged(key, epoch)) {
-					this.stats.memoryHits++;
-					void this.refreshInBackground(input, key, this.invalidationEpoch(key), runtime);
-					return value;
-				}
-				MAP_DELETE.call(this.memory, key);
 			}
 		}
 		if (this.options.singleFlight !== false) {
@@ -227,6 +227,11 @@ export class ActiveFunctionCache<TInput, TValue> {
 		if (!bypassCache && !getOptions.refresh) {
 			const cached = await this.cacheGet(key, runtime);
 			expectedVersion = cached?.version;
+			// Only a recovery performed by this read can advance its publication rights.
+			// A concurrent set or invalidation owns its own, newer generation.
+			if (cached?.recoveryEpoch !== undefined) {
+				expectedEpoch = expectedPublicationEpoch = cached.recoveryEpoch;
+			}
 			if (cached?.hit !== undefined && this.invalidationEpochUnchanged(key, expectedEpoch)) {
 				this.stats.cacheHits++;
 				if (this.publicationEpochUnchanged(key, expectedPublicationEpoch)) this.memorySet(key, cached.hit.stored, runtime);
@@ -236,10 +241,7 @@ export class ActiveFunctionCache<TInput, TValue> {
 			expectedVersion = await this.refreshCacheVersion(key, runtime);
 		}
 		this.stats.misses++;
-		const publicationEpoch = this.invalidationEpochUnchanged(key, expectedEpoch)
-			? expectedPublicationEpoch
-			: this.publicationEpoch(key);
-		return await this.compute(input, key, this.invalidationEpoch(key), expectedVersion, publicationEpoch, getOptions.refresh === true, runtime);
+		return await this.compute(input, key, expectedEpoch, expectedVersion, expectedPublicationEpoch, getOptions.refresh === true, runtime);
 	}
 
 	async peek(input: TInput) {
@@ -297,7 +299,7 @@ export class ActiveFunctionCache<TInput, TValue> {
 		if (transactionContext?.isInTransaction()) {
 			assertContextTransactionWritable(transactionContext, 'invalidate function cache entries');
 			const deferredRuntime = this.deferredRuntime(transactionContext);
-			await transactionContext.afterCommitInternal(() => this.invalidateResolvedKey(key, deferredRuntime));
+			await transactionContext.afterCommitInternal(async () => { await this.invalidateResolvedKey(key, deferredRuntime); });
 			return;
 		}
 		await this.invalidateResolvedKey(key, runtime);
@@ -331,7 +333,7 @@ export class ActiveFunctionCache<TInput, TValue> {
 			if (!deleted) clearPendingInvalidation(key);
 		}
 		if (adapter) clearInvalidationFailure(adapter, key);
-		this.bumpInvalidationEpoch(key);
+		const completedEpoch = this.bumpInvalidationEpoch(key);
 		clearPendingInvalidation(key);
 		if (context) {
 			await context.runHooks('afterCacheInvalidate', {
@@ -341,6 +343,7 @@ export class ActiveFunctionCache<TInput, TValue> {
 			});
 		}
 		this.stats.invalidations++;
+		return completedEpoch;
 	}
 
 	clearMemory() {
@@ -489,6 +492,7 @@ export class ActiveFunctionCache<TInput, TValue> {
 		const distributed = this.distributedAdapter(adapter);
 		if (!adapter) return undefined;
 		if (hasPendingInvalidation(key)) return undefined;
+		let recoveryEpoch: number | undefined;
 		if (hasInvalidationFailure(adapter, key)) {
 			if (!distributed) {
 				this.diagnosticCounters.failedKeyBypasses++;
@@ -497,7 +501,7 @@ export class ActiveFunctionCache<TInput, TValue> {
 			this.diagnosticCounters.recoveryAttempts++;
 			// A fresh fence must invalidate older fills before accepting a version
 			// for recovery. Reading the poisoned value's version alone is unsafe.
-			await this.invalidateResolvedKey(key, runtime);
+			recoveryEpoch = await this.invalidateResolvedKey(key, runtime);
 		}
 		if (context) await this.beforeCacheGet(context, key);
 		if (hasPendingInvalidation(key)) return undefined;
@@ -518,13 +522,13 @@ export class ActiveFunctionCache<TInput, TValue> {
 		const rawValue = rawValues[0] as TValue | undefined;
 		const stored = sanitizeFunctionCacheValue(rawValue, `Function cache adapter "${adapter.kind}" getMany result[0]`);
 		const value = context ? await this.afterCacheGet(context, key, cloneFunctionCacheValue(stored)) : stored;
-		if (value === undefined) return { version };
+		if (value === undefined) return { version, recoveryEpoch };
 		return {
 			hit: {
 				stored: stored === undefined ? value : stored,
 				value
 			},
-			version
+			version, recoveryEpoch
 		};
 	}
 
@@ -657,7 +661,8 @@ export class ActiveFunctionCache<TInput, TValue> {
 			return { found: false, stale: false };
 		}
 		if (entry.expires !== undefined && entry.expires <= Date.now()) {
-			if (options.allowStale && entry.staleUntil !== undefined && entry.staleUntil > Date.now()) {
+			if (entry.staleUntil !== undefined && entry.staleUntil > Date.now()) {
+				if (!options.allowStale) return { found: false, stale: false };
 				return { found: true, stale: true, value: cloneFunctionCacheValue(entry.value) };
 			}
 			MAP_DELETE.call(this.memory, key);

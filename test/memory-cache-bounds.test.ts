@@ -57,3 +57,21 @@ test('memory cache options reject malformed bounds without evaluating accessors'
 	assert.equal(called, false);
 	assert.throws(() => createFunctionCache({ prefix: 'invalid-sweep-size', factory: (input: number) => input, memory: { sweepSize: 0 } }), /positive safe integer/);
 });
+
+test('peek hides an expired entry without consuming the stale refresh window', async (t) => {
+	t.mock.timers.enable({ apis: ['Date'], now: 10_000 });
+	let calls = 0;
+	const cache = createFunctionCache({
+		prefix: 'peek-stale', cache: false, ttl: 1, staleWhileRevalidate: 30, factory: () => ++calls
+	});
+	await cache.set('stale', 7);
+	await cache.set('expired', 7);
+	t.mock.timers.tick(2_000);
+	assert.equal(await cache.peek('stale'), undefined);
+	assert.equal(calls, 0);
+	assert.equal(await cache.get('stale'), 7);
+	assert.equal(calls, 1);
+	t.mock.timers.tick(29_000);
+	assert.equal(await cache.peek('expired'), undefined);
+	assert.equal(await cache.get('expired'), 2);
+});

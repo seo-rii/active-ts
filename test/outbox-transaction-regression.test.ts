@@ -5658,3 +5658,24 @@ for (const restore of ['append', 'requeue'] as const) {
 		assert.deepEqual(await outbox.drain(), []);
 	});
 }
+
+test('memory outbox reserves event IDs across pending and dead-letter collections', async () => {
+	const outbox = new MemoryOutboxAdapter();
+	const time = '2026-10-13T00:00:00.000Z';
+	const event = { id: 'failed', model: 'outbox_transaction_account', modelId: 1,
+		operation: 'update' as const, createdAt: time };
+	const failure = (id: string) => ({
+		identity: { id }, event: { ...event, id },
+		attempt: 1, maxAttempts: 1, failedAt: time, error: 'delivery failed'
+	});
+	await outbox.append(event);
+	await outbox.drain();
+	await outbox.deadLetter([failure(event.id)]);
+	await assert.rejects(outbox.append(event), /already exists/);
+	await assert.rejects(outbox.requeue([{ ...event, id: 'new' }, event]), /already exists/);
+	await assert.rejects(outbox.retry([{ ...failure(event.id), maxAttempts: 2, retryAt: time }]), /already exists/);
+	await outbox.append({ ...event, id: 'pending' });
+	await assert.rejects(outbox.deadLetter([failure('new'), failure('pending')]), /already exists/);
+	assert.deepEqual((await outbox.list()).map(item => item.id), ['pending']);
+	assert.deepEqual((await outbox.listDeadLetters()).map(item => item.id), ['failed']);
+});

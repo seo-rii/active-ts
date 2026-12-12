@@ -209,12 +209,23 @@ read again. No timer is installed; an idle cache retains entries until its next
 operation. Function-cache sweeps preserve values within their configured
 stale-while-revalidate window.
 
-Function-cache calls capture plain data objects, arrays, and dates before resolving a
-key or namespace. The factory uses that same snapshot, so changing the caller's
-data after `get()` starts cannot store a different input's result under the old
-key. Custom key resolvers may also accept opaque class instances; keep those
-objects and any opaque values nested in the input immutable until the operation
-finishes, because their prototypes and identity remain caller-owned.
+Function-cache calls copy plain data properties, arrays, and dates before
+resolving a key or namespace. The factory sees the same snapshot. Convert
+array and Date subclasses to plain data before calling the cache if you need
+their custom methods or properties. Their copies use the built-in prototypes.
+
+The default key describes values. It treats two structurally equal objects
+the same whether or not they are shared references. Use a custom key when
+the factory depends on reference sharing. For example, a factory that only
+checks `input.a === input.b` can use
+`key: input => input.a === input.b ? 'shared' : 'distinct'`.
+
+Custom key resolvers can accept opaque class instances. Keep these objects
+immutable until the operation finishes because their identity and prototype
+remain caller-owned. The default key rejects accessors on plain objects.
+With a custom key, copying an accessor preserves its getter, which can still
+observe changing external state. Read the getter once into a plain input
+such as `cache.get({ id: source.id })` so the factory and key agree.
 
 ## Relations
 

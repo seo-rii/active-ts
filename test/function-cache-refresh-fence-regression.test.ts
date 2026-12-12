@@ -294,3 +294,60 @@ test('refresh singleflight remains shared while afterCacheSet hooks finish', asy
 	assert.deepEqual(await second, { revision: 1 });
 	assert.equal(calls, 1);
 });
+
+for (const singleFlight of [true, false]) {
+	test(`a slow persistent miss cannot overwrite a later set (singleFlight=${singleFlight})`, async () => {
+		const started = deferred();
+		const release = deferred();
+		class SlowRead extends MemoryCacheAdapter {
+			override async getMany(keys: string[]) {
+				const snapshot = await super.getMany(keys);
+				started.resolve();
+				await release.promise;
+				return snapshot;
+			}
+		}
+		const adapter = new SlowRead();
+		const cache = createFunctionCache({
+			prefix: `set-during-miss-${singleFlight}`, cache: adapter, singleFlight, factory: () => 1
+		});
+		const pending = cache.get(1);
+		await started.promise;
+		await cache.set(1, 2);
+		assert.equal(await cache.peek(1), 2);
+		release.resolve();
+		assert.equal(await pending, 1);
+		assert.equal(await cache.peek(1), 2);
+		assert.deepEqual(Object.values(adapter.snapshot()).map(entry => entry.value), [2]);
+		assert.equal(cache.stats.sets, 1);
+	});
+}
+
+test('a delayed memory hit cannot evict a newer memory-only set', async () => {
+	const started = deferred();
+	const release = deferred();
+	const context = createActiveTs({
+		stores: { default: new MemoryStoreAdapter() },
+		plugins: [{
+			name: 'delay-memory-hit',
+			hooks: {
+				async afterCacheGet(payload) {
+					if (payload.result !== 'old') return;
+					started.resolve();
+					await release.promise;
+				}
+			}
+		}]
+	});
+	const cache = createFunctionCache({
+		prefix: 'set-during-memory-hit', context, cache: false, factory: () => 'computed'
+	});
+	await cache.set(1, 'old');
+	const pending = cache.get(1);
+	await started.promise;
+	await cache.set(1, 'new');
+	release.resolve();
+	await pending;
+	assert.equal(await cache.peek(1), 'new');
+	assert.equal(cache.stats.sets, 2);
+});
