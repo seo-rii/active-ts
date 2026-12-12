@@ -1278,6 +1278,19 @@ rejecting; successful peer writes are not rolled back. Payload encoding still
 finishes before any write script is dispatched, so codec/size failures cannot
 partially write a prepared batch. This option bounds concurrency, not total RPCs.
 
+For a costly asynchronous codec, set `maxDecodeConcurrency` to a positive
+safe integer. For example, `maxDecodeConcurrency: 2` permits two simultaneous
+decodes per read batch. Ordinary reads still use one `mGet` and retain its
+whole reply. The adapter checks payload sizes and snapshots Buffers before
+starting bounded decodes. Results retain input order. On the first observed
+failure, the adapter stops dispatching queued work and waits for started
+decodes before reporting that failure. A versioned read keeps each script and
+its decode together, so the smaller of the two concurrency limits applies.
+
+Omitting `maxDecodeConcurrency` keeps eager decoding with `Promise.all` after
+`mGet`. Versioned reads then use only `maxConcurrency`. Neither limit applies
+across independent batches.
+
 Cache codecs can wrap any cache adapter, or be passed directly to Redis/Valkey
 for encryption-style extensions:
 
