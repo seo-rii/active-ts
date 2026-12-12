@@ -1911,13 +1911,7 @@ export class ActiveContext {
 						meta.idField,
 						`Store adapter "${store.kind}" getMany`
 					);
-					const afterRead = await this.runHooks('afterRead', {
-						model: meta,
-						ids: cloneArray(chunk),
-						result: loaded,
-						operation: 'read'
-					});
-					loaded = sanitizeReadResult(afterRead.result, chunk, meta.idField, 'afterRead');
+					loaded = await this.#applyAfterRead(meta, chunk, loaded);
 					for (let index = 0; index < loaded.length; index++) {
 						const item = this.instantiate(model, loaded[index]);
 						if (item) {
@@ -1930,6 +1924,30 @@ export class ActiveContext {
 				return result;
 			}
 		));
+	}
+
+	// Hooks may edit the same objects in place. Capture the entity lock tokens
+	// separately from the cache adapter's own opaque revisions.
+	#readVersions(rows: Array<Record<string, unknown> | null | undefined>) {
+		const versions: unknown[] = [];
+		for (let index = 0; index < rows.length; index++) versions[index] = valueFor(rows[index], 'version');
+		return versions;
+	}
+
+	async #applyAfterRead(meta: ResolvedModelMeta, ids: EntityId[], rows: Array<Record<string, unknown> | null>) {
+		const versions = this.#readVersions(rows);
+		const after = await this.runHooks('afterRead', {
+			model: meta,
+			ids: cloneArray(ids),
+			result: rows,
+			operation: 'read'
+		});
+		const result = sanitizeReadResult(after.result, ids, meta.idField, 'afterRead');
+		for (let index = 0; index < result.length; index++) {
+			const row = result[index];
+			if (row) assertReadVersion(meta, versions[index], row, 'afterRead');
+		}
+		return result;
 	}
 
 	loadManyNow<TModel>(model: ModelConstructor<TModel>, ids: EntityId[]): Promise<Array<TModel | null>> {
@@ -2047,6 +2065,7 @@ export class ActiveContext {
 						);
 					}
 					readableCached = applyNegativeCachePolicy(readableCached, meta);
+					const entityVersions = this.#readVersions(readableCached);
 					const afterCacheGet = await this.runHooks('afterCacheGet', {
 						model: meta,
 						ids: cloneArray(readableIds),
@@ -2058,6 +2077,7 @@ export class ActiveContext {
 					readableCached = applyNegativeCachePolicy(readableCached, meta);
 					for (let index = 0; index < readableCached.length; index++) {
 						const value = readableCached[index];
+						if (value) assertReadVersion(meta, entityVersions[index], value, 'afterCacheGet');
 						const sourceIndex = cacheReadableIndexes[index];
 						const key = cacheKeys[sourceIndex];
 						if (
@@ -2100,13 +2120,7 @@ export class ActiveContext {
 						meta.idField,
 						`Store adapter "${store.kind}" getMany`
 					);
-					const afterRead = await this.runHooks('afterRead', {
-						model: meta,
-						ids: cloneArray(missingIds),
-						result: loaded,
-						operation: 'read'
-					});
-					loaded = sanitizeReadResult(afterRead.result, missingIds, meta.idField, 'afterRead');
+					loaded = await this.#applyAfterRead(meta, missingIds, loaded);
 				}
 				const loadedById = new Map<string, any | null>();
 				for (let index = 0; index < missingIds.length; index++) {
@@ -2307,7 +2321,8 @@ export class ActiveContext {
 			}
 			captureConstructorData(cloneSafeDataObject(data, `${meta.name} constructor data`));
 		}
-		const originalData = meta.datastore?.ancestor ? cloneSafeDataObject(data, `${meta.name} constructor input`) : undefined;
+		const originalData = meta.datastore?.ancestor || typeof valueFor(data, 'version') === 'number'
+			? cloneSafeDataObject(data, `${meta.name} constructor input`) : undefined;
 		const item = new model(data, this, { persisted: true, [MODEL_PERSISTED_TOKEN]: true });
 		validateReadConstructorResult(meta, id, originalData, item);
 		return options.partial ? markPartialModel(item as object) as TModel : item;
@@ -2387,6 +2402,7 @@ export class ActiveContext {
 			validated = meta.validator(cloneSafeData(decoded));
 			const clean = cloneSafeDataObject(validated, `${meta.name} read data`);
 			assertReadValidatorPreservesId(meta, decoded, clean);
+			assertReadVersion(meta, valueFor(decoded, 'version'), clean, 'read validator');
 			assertReadTransformPreservesAncestor(meta, decoded, clean, 'read validator');
 			return clean;
 		} catch (error) {
@@ -3505,9 +3521,11 @@ export class ActiveContext {
 		if (!pending.length) return;
 		const expectedIds: EntityId[] = [];
 		const pendingEntries: Array<[string, any]> = [];
+		const entityVersions: unknown[] = [];
 		for (let index = 0; index < pending.length; index++) {
 			expectedIds[index] = pending[index].id;
 			pendingEntries[index] = pending[index].entry;
+			entityVersions[index] = valueFor(pendingEntries[index][1], 'version');
 		}
 		const hookEntries = cloneCacheSetEntries(pendingEntries);
 		const expectedEntryKeys = cacheEntryKeys(pendingEntries);
@@ -3523,6 +3541,7 @@ export class ActiveContext {
 		const writable: Array<{ id: EntityId; entry: [string, any] }> = [];
 		for (let index = 0; index < nextEntries.length; index++) {
 			const entry = nextEntries[index];
+			if (mode === 'positive') assertReadVersion(meta, entityVersions[index], entry[1], 'beforeCacheSet');
 			if (this.cacheEpochUnchanged(cache, entry[0], expectedEpochs)) {
 				writable[writable.length] = { id: expectedIds[index], entry };
 			}
@@ -5532,7 +5551,21 @@ function validateReadConstructorResult(
 ) {
 	const constructedData = modelDataValue(item, `${meta.name} constructor result`);
 	assertResultMatchesId(constructedData, id, meta.idField, `${meta.name} constructor result`);
-	if (before) assertReadTransformPreservesAncestor(meta, before, constructedData, 'constructor');
+	if (before) {
+		assertReadVersion(meta, valueFor(before, 'version'), constructedData, 'constructor');
+		assertReadTransformPreservesAncestor(meta, before, constructedData, 'constructor');
+	}
+}
+
+function assertReadVersion(
+	meta: ResolvedModelMeta,
+	expected: unknown,
+	row: Record<string, unknown>,
+	operation: string
+) {
+	if (typeof expected === 'number' && valueFor(row, 'version') !== expected) {
+		throw new ActiveTsValidationError(`${meta.name} ${operation} cannot change the stored version.`);
+	}
 }
 
 function assertReadTransformPreservesAncestor(

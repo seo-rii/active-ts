@@ -10,6 +10,7 @@ import {
 	ActiveTsValidationError,
 	safeErrorMessage
 } from './errors.js';
+import { assertSoftDeleteMarker } from './soft-delete-guard.js';
 import { LazyRef } from './lazy-ref.js';
 import { isPartialModel } from './partial-model.js';
 import { findTypedViewDetails, type TypedView } from './typed-view.js';
@@ -544,7 +545,12 @@ export abstract class Model<TData extends Record<string, any> = Record<string, a
 				);
 			}
 			data.version = nextVersion;
+			// The validator previously saw only the expected version, not the row being stored.
+			if (meta.validator && !isDeepStrictEqual(context.validateWrite(meta, data), data)) {
+				throw new ActiveTsValidationError(`Validation cannot change the versioned update for ${meta.name}.`);
+			}
 		}
+		assertSoftDeleteMarker(this, data);
 		assertReplaceableDataTarget(this.data, data, `${meta.name} model data`, true);
 		assertDatastoreWriteMatchesScopedAncestor(
 			meta,
@@ -767,7 +773,7 @@ export abstract class Model<TData extends Record<string, any> = Record<string, a
 						SET_ADD.call(identities, identity);
 					}
 					for (let index = 0; index < prepared.length; index++) {
-						await writePreparedModelCreate(prepared[index], true);
+						await writePreparedModelCreate(prepared[index]);
 					}
 					const items: TModel[] = [];
 					for (let index = 0; index < prepared.length; index++) {
@@ -840,7 +846,7 @@ export abstract class Model<TData extends Record<string, any> = Record<string, a
 					for (let index = 0; index < prepared.length; index++) {
 						const entry = prepared[index];
 						if (entry.operation === 'create') {
-							await writePreparedModelCreate(entry.create, true);
+							await writePreparedModelCreate(entry.create);
 						} else {
 							await (entry.item as Model).writePreparedSave(entry.update);
 						}
@@ -1031,8 +1037,16 @@ async function prepareModelCreate<TModel extends Model>(
 		throw new ActiveTsValidationError(`Cannot create ${meta.name} without id field "${meta.idField}".`);
 	}
 	assertSafeEntityId(id, `${meta.name}.${meta.idField}`);
+	if (typeof clean.version === 'number') {
+		if (meta.idField === 'version') {
+			throw new ActiveTsConfigurationError('A numeric version cannot also be the model id.');
+		}
+		if (!Number.isSafeInteger(clean.version) || clean.version < 0) {
+			throw new ActiveTsValidationError(`Initial version for ${meta.name} must be a non-negative safe integer.`);
+		}
+	}
 	const committedData = cloneSafeDataObject(clean, `${meta.name} committed create data`);
-	const item = new model(clean, context, { persisted: true, [MODEL_PERSISTED_TOKEN]: true }) as TModel;
+	const item = new model(cloneSafeDataObject(clean, `${meta.name} create constructor input`), context, { persisted: true, [MODEL_PERSISTED_TOKEN]: true }) as TModel;
 	const encodedData = context.encodeWrite(meta, clean);
 	const writeOptions = datastoreWriteOptions(meta, id, clean);
 	const prepared = {
@@ -1041,7 +1055,7 @@ async function prepareModelCreate<TModel extends Model>(
 		meta,
 		store: contextInternalStore(context, meta.store),
 		id,
-		data: clean,
+		data: item.data,
 		committedData,
 		encodedData,
 		writeOptions,
@@ -1068,16 +1082,13 @@ function preparedCreateIdentity(prepared: PreparedModelCreate<Model>) {
 }
 
 async function writePreparedModelCreate<TModel extends Model>(
-	prepared: PreparedModelCreate<TModel>,
-	assertPreparedTarget = false
+	prepared: PreparedModelCreate<TModel>
 ) {
-	if (assertPreparedTarget) {
-		const currentData = cloneSafeDataObject(prepared.item.data, `${prepared.meta.name} prepared create data`);
-		if (!isDeepStrictEqual(currentData, prepared.committedData)) {
-			throw new ActiveTsValidationError(
-				`Prepared create target cannot change committed ${prepared.meta.name} data before the store write.`
-			);
-		}
+	const currentData = cloneSafeDataObject(prepared.item.data, `${prepared.meta.name} prepared create data`);
+	if (!isDeepStrictEqual(currentData, prepared.committedData)) {
+		throw new ActiveTsValidationError(
+			`Prepared create target cannot change committed ${prepared.meta.name} data before the store write.`
+		);
 	}
 	await writeWithConflictInvalidation(
 		prepared.context, prepared.model, prepared.id,

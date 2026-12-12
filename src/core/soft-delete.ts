@@ -3,7 +3,7 @@ import { runTrackedContextOperation } from './context-internal.js';
 import { ActiveTsConfigurationError, ActiveTsValidationError } from './errors.js';
 import { BOUND_CONTEXT, staticMarkerValue } from './model-markers.js';
 import { setPath, valueFor } from './query-utils.js';
-import { markSoftDeletePlanGuard } from './soft-delete-guard.js';
+import { markSoftDeletePlanGuard, saveSoftDeleteMarker } from './soft-delete-guard.js';
 import {
 	assertDenseArrayItems,
 	assertSafeCacheKey,
@@ -81,8 +81,7 @@ export function softDelete<TModel extends { data: any }>(
 		const field = assertSafeFieldPath(safeOptions.field ?? 'deletedAt', 'soft-delete field');
 		const loaded = await activeContext.loadByIdFresh(model, id);
 		if (!loaded) return null;
-		setPath((loaded as any).data, field, softDeleteTimestamp(safeOptions));
-		await (loaded as any).save();
+		await saveSoftDeleteMarker(loaded as any, field, softDeleteTimestamp(safeOptions));
 		return loaded;
 	});
 }
@@ -98,8 +97,7 @@ export function restore<TModel extends { data: any }>(
 		const field = assertSafeFieldPath(safeOptions.field ?? 'deletedAt', 'soft-delete field');
 		const loaded = await activeContext.loadByIdFresh(model, id);
 		if (!loaded) return null;
-		setPath((loaded as any).data, field, null);
-		await (loaded as any).save();
+		await saveSoftDeleteMarker(loaded as any, field, null);
 		return loaded;
 	});
 }
