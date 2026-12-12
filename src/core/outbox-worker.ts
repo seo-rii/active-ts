@@ -714,36 +714,42 @@ export async function runSearchSyncMutationWithLease(
 	let renewalLost = false;
 	let mutationError: unknown;
 	let mutationFailed = false;
-	let renewalChain = Promise.resolve();
+	let finished = false;
+	let pendingRenewal: Promise<void> | undefined;
 	let timer: NodeJS.Timeout | undefined;
-	if (outbox.renewLease) {
-		const interval = searchSyncLeaseRenewalInterval(event);
-		timer = setInterval(() => {
-			renewalChain = renewalChain.then(async () => {
-				if (renewalError !== undefined || renewalLost) return;
-				try {
-					const renewed = await outbox.renewLease!(activeEvent);
-					if (renewed === undefined) {
-						renewalLost = true;
-						return;
-					}
-					const normalized = sanitizeOutboxEvent(renewed, { requireModelId: true });
-					assertOutboxLeaseRenewal(activeEvent, normalized);
-					activeEvent = normalized;
-				} catch (error) {
-					renewalError = error;
-				}
-			});
-		}, interval);
+
+	function scheduleRenewal() {
+		timer = setTimeout(() => {
+			pendingRenewal = renew();
+		}, searchSyncLeaseRenewalInterval(activeEvent));
 	}
+
+	async function renew() {
+		try {
+			const renewed = await outbox.renewLease!(activeEvent);
+			if (renewed === undefined) {
+				renewalLost = true;
+				return;
+			}
+			const normalized = sanitizeOutboxEvent(renewed, { requireModelId: true });
+			assertOutboxLeaseRenewal(activeEvent, normalized);
+			activeEvent = normalized;
+			if (!finished) scheduleRenewal();
+		} catch (error) {
+			renewalError = error ?? new Error(`Outbox event "${event.id}" lease renewal failed without a reason.`);
+		}
+	}
+
+	if (outbox.renewLease) scheduleRenewal();
 	try {
 		await mutation();
 	} catch (error) {
 		mutationFailed = true;
 		mutationError = error;
 	} finally {
-		if (timer !== undefined) clearInterval(timer);
-		await renewalChain;
+		finished = true;
+		if (timer !== undefined) clearTimeout(timer);
+		await pendingRenewal;
 	}
 	if (mutationFailed) {
 		return {

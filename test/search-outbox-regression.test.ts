@@ -3491,7 +3491,7 @@ test('search sync retries the latest renewed snapshot when a mutation rejects', 
 	let renewals = 0;
 	const repairs: any[] = [];
 	const retryFailures: any[] = [];
-	let renewalTimer: ReturnType<typeof setInterval> | undefined;
+	let renewalTimer: ReturnType<typeof setTimeout> | undefined;
 	const search = {
 		kind: 'memory',
 		capabilities: { index: true },
@@ -3551,15 +3551,15 @@ test('search sync retries the latest renewed snapshot when a mutation rejects', 
 		ack: async () => undefined
 	};
 
-	const originalSetInterval = globalThis.setInterval;
-	globalThis.setInterval = ((
+	const originalSetTimeout = globalThis.setTimeout;
+	globalThis.setTimeout = ((
 		callback: (...args: any[]) => void,
 		delay?: number,
 		...args: any[]
 	) => {
-		renewalTimer = originalSetInterval(callback, delay, ...args);
+		renewalTimer = originalSetTimeout(callback, delay, ...args);
 		return renewalTimer;
-	}) as typeof setInterval;
+	}) as typeof setTimeout;
 	try {
 		await assert.rejects(
 			() => runSearchSyncWorker({
@@ -3572,7 +3572,7 @@ test('search sync retries the latest renewed snapshot when a mutation rejects', 
 			/mutation rejected after renewal/
 		);
 	} finally {
-		globalThis.setInterval = originalSetInterval;
+		globalThis.setTimeout = originalSetTimeout;
 	}
 	assert.equal(renewals, 1);
 	assert.equal(retryFailures.length, 1);
