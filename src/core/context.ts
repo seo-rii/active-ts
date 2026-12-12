@@ -1926,10 +1926,16 @@ export class ActiveContext {
 		));
 	}
 
-	async #applyAfterRead(meta: ResolvedModelMeta, ids: EntityId[], rows: Array<Record<string, unknown> | null>) {
-		// A hook may edit the same objects in place. Capture the store's lock tokens first.
+	// Hooks may edit the same objects in place. Capture the entity lock tokens
+	// separately from the cache adapter's own opaque revisions.
+	#readVersions(rows: Array<Record<string, unknown> | null | undefined>) {
 		const versions: unknown[] = [];
 		for (let index = 0; index < rows.length; index++) versions[index] = valueFor(rows[index], 'version');
+		return versions;
+	}
+
+	async #applyAfterRead(meta: ResolvedModelMeta, ids: EntityId[], rows: Array<Record<string, unknown> | null>) {
+		const versions = this.#readVersions(rows);
 		const after = await this.runHooks('afterRead', {
 			model: meta,
 			ids: cloneArray(ids),
@@ -2059,6 +2065,7 @@ export class ActiveContext {
 						);
 					}
 					readableCached = applyNegativeCachePolicy(readableCached, meta);
+					const entityVersions = this.#readVersions(readableCached);
 					const afterCacheGet = await this.runHooks('afterCacheGet', {
 						model: meta,
 						ids: cloneArray(readableIds),
@@ -2070,6 +2077,7 @@ export class ActiveContext {
 					readableCached = applyNegativeCachePolicy(readableCached, meta);
 					for (let index = 0; index < readableCached.length; index++) {
 						const value = readableCached[index];
+						if (value) assertReadVersion(meta, entityVersions[index], value, 'afterCacheGet');
 						const sourceIndex = cacheReadableIndexes[index];
 						const key = cacheKeys[sourceIndex];
 						if (
@@ -3513,9 +3521,11 @@ export class ActiveContext {
 		if (!pending.length) return;
 		const expectedIds: EntityId[] = [];
 		const pendingEntries: Array<[string, any]> = [];
+		const entityVersions: unknown[] = [];
 		for (let index = 0; index < pending.length; index++) {
 			expectedIds[index] = pending[index].id;
 			pendingEntries[index] = pending[index].entry;
+			entityVersions[index] = valueFor(pendingEntries[index][1], 'version');
 		}
 		const hookEntries = cloneCacheSetEntries(pendingEntries);
 		const expectedEntryKeys = cacheEntryKeys(pendingEntries);
@@ -3531,6 +3541,7 @@ export class ActiveContext {
 		const writable: Array<{ id: EntityId; entry: [string, any] }> = [];
 		for (let index = 0; index < nextEntries.length; index++) {
 			const entry = nextEntries[index];
+			if (mode === 'positive') assertReadVersion(meta, entityVersions[index], entry[1], 'beforeCacheSet');
 			if (this.cacheEpochUnchanged(cache, entry[0], expectedEpochs)) {
 				writable[writable.length] = { id: expectedIds[index], entry };
 			}

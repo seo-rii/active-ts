@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createActiveTs, defineModel, MemoryStoreAdapter, Model } from '../src/index.js';
+import { createActiveTs, defineModel, MemoryCacheAdapter, MemoryStoreAdapter, Model, type ActiveTsHookPayload } from '../src/index.js';
 
 type Row = { id: number; n: number; version?: number };
 
@@ -110,3 +110,37 @@ test('a numeric optimistic version cannot double as the id', async () => {
 	await assert.rejects(() => Bound.create({ version: 1 }), /numeric version cannot also be/);
 	assert.deepEqual(store.dump('version_identity'), []);
 });
+
+for (const boundary of ['beforeCacheSet', 'afterCacheGet'] as const) {
+	test(`${boundary} cannot strip or replace a numeric lock version on a cached row`, async () => {
+		for (const change of ['strip', 'replace']) {
+			class RowModel extends Model<Row> {}
+			const name = 'cache_hook_versions';
+			const rows = [{ id: 1, n: 1 }, { id: 2, n: 2, version: 0 }];
+			let enabled = true;
+			defineModel<Row>({ name, cache: { ttl: 60, negativeTtl: 10 } }).hooks({
+				[boundary]({ data, result }: ActiveTsHookPayload) {
+					if (!enabled) return;
+					const row = boundary === 'beforeCacheSet' ? data[1]?.[1] : result[1];
+					if (!row) return;
+					if (change === 'strip') delete row.version;
+					else if (boundary === 'beforeCacheSet') data[1][1] = { ...row, version: 1 };
+					else result[1] = { ...row, version: 1 };
+				}
+			}).attach(RowModel);
+			const store = new MemoryStoreAdapter();
+			const cache = new MemoryCacheAdapter();
+			const context = createActiveTs({ stores: { default: store }, caches: { default: cache } });
+			await store.seed(name, rows);
+			const read = () => context.loadManyNow(RowModel, [1, 2, 3]);
+			if (boundary === 'afterCacheGet') await read();
+			await assert.rejects(read(), new RegExp(boundary + '.*version'));
+			assert.deepEqual(store.dump(name), rows);
+			if (boundary === 'beforeCacheSet') assert.deepEqual(Object.keys(cache.snapshot()), []);
+			enabled = false;
+			const [, protectedRow, missing] = await read();
+			assert.equal(protectedRow?.data.version, 0);
+			assert.equal(missing, null);
+		}
+	});
+}
