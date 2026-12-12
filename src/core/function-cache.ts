@@ -109,6 +109,7 @@ const functionCachePendingInvalidations = new Map<string, number>();
 const functionCachePendingWrites = new Map<string, Promise<void>>();
 const functionCacheTransactionScopes = new WeakMap<ActiveContext, number>();
 const functionCacheRuntimeScopes = new WeakMap<object, number>();
+const ARRAY_SORT = Array.prototype.sort;
 const DATE_GET_TIME = Date.prototype.getTime;
 const DATE_TO_ISO_STRING = Date.prototype.toISOString;
 let functionCacheDefaultInvalidationEpoch = 0;
@@ -1246,7 +1247,9 @@ function stableStringify(input: unknown, seen: WeakSet<object>): string {
 		if (WEAKSET_HAS.call(seen, input)) throw new ActiveTsValidationError('Cannot create a stable cache key for circular input.');
 		WEAKSET_ADD.call(seen, input);
 		try {
-			const keys = sortedStableInputPropertyNames(input);
+			const keys = Object.getOwnPropertyNames(input);
+			// Property names are strings, so the default sort preserves the UTF-16 key order.
+			ARRAY_SORT.call(keys);
 			let entries = '';
 			for (let index = 0; index < keys.length; index++) {
 				const key = keys[index]!;
@@ -1264,22 +1267,6 @@ function stableStringify(input: unknown, seen: WeakSet<object>): string {
 
 function stableStringComponent(value: string) {
 	return `${value.length}:${value}`;
-}
-
-function sortedStableInputPropertyNames(input: object) {
-	const names = Object.getOwnPropertyNames(input);
-	const sorted: string[] = [];
-	for (let index = 0; index < names.length; index++) {
-		insertSortedString(sorted, names[index]!);
-	}
-	return sorted;
-}
-
-function insertSortedString(values: string[], value: string) {
-	let index = 0;
-	while (index < values.length && values[index]! < value) index++;
-	for (let move = values.length; move > index; move--) values[move] = values[move - 1]!;
-	values[index] = value;
 }
 
 function stableInputPropertyValue(input: object, key: string) {
