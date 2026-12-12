@@ -1646,6 +1646,14 @@ helpers by default; opt into the filtered `query()` fallback only with
 const total = await Account.query().where('score', '>=', 10).sum('score');
 ```
 
+Memory and SQLite scale numeric inputs before accumulating sums and averages
+to reduce intermediate overflow. Memory also compensates for rounding during
+cancellation. SQLite materializes matching rows within the aggregate statement
+to compute a scale from the row count. These helpers return floating-point
+numbers. Rounding can vary by backend and input order, so use a tolerance
+appropriate for your data when comparing results. Public aggregate helpers
+reject sums outside the finite number range.
+
 Built-in optimized paths:
 
 - memory computes aggregates without incrementing query stats
