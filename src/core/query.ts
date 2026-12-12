@@ -1178,6 +1178,13 @@ function withDatastoreReadConsistency(
 	};
 }
 
+function scalarAggregateValue(result: AggregateResult, alias: string) {
+	if (!Object.hasOwn(result, alias)) {
+		throw new ActiveTsValidationError(`A hook removed the requested aggregate alias "${alias}".`);
+	}
+	return result[alias];
+}
+
 export class QueryBuilder<TModel extends { data: any }, TData extends Record<string, any> = TModel['data']> {
 	private readonly plan: QueryPlan<TData> = {
 		where: [],
@@ -1511,7 +1518,7 @@ export class QueryBuilder<TModel extends { data: any }, TData extends Record<str
 			() => this.activeContext('run aggregate queries'),
 			async () => {
 				const result = await this.aggregate({ count: 'count' });
-				return Number(result.count ?? 0);
+				return Number(scalarAggregateValue(result, 'count'));
 			}
 		);
 	}
@@ -1521,7 +1528,7 @@ export class QueryBuilder<TModel extends { data: any }, TData extends Record<str
 			() => this.activeContext('run aggregate queries'),
 			async () => {
 				const result = await this.aggregate({ sum: { op: 'sum', field } } as any);
-				return Number(result.sum ?? 0);
+				return Number(scalarAggregateValue(result, 'sum'));
 			}
 		);
 	}
@@ -1531,7 +1538,7 @@ export class QueryBuilder<TModel extends { data: any }, TData extends Record<str
 			() => this.activeContext('run aggregate queries'),
 			async () => {
 				const result = await this.aggregate({ avg: { op: 'avg', field } } as any);
-				return result.avg as number | null;
+				return scalarAggregateValue(result, 'avg') as number | null;
 			}
 		);
 	}
@@ -1543,7 +1550,7 @@ export class QueryBuilder<TModel extends { data: any }, TData extends Record<str
 			() => this.activeContext('run aggregate queries'),
 			async () => {
 				const result = await this.aggregate({ min: { op: 'min', field } } as any);
-				return result.min as TField extends keyof TData ? TData[TField] | null : unknown;
+				return scalarAggregateValue(result, 'min') as TField extends keyof TData ? TData[TField] | null : unknown;
 			}
 		);
 	}
@@ -1555,7 +1562,7 @@ export class QueryBuilder<TModel extends { data: any }, TData extends Record<str
 			() => this.activeContext('run aggregate queries'),
 			async () => {
 				const result = await this.aggregate({ max: { op: 'max', field } } as any);
-				return result.max as TField extends keyof TData ? TData[TField] | null : unknown;
+				return scalarAggregateValue(result, 'max') as TField extends keyof TData ? TData[TField] | null : unknown;
 			}
 		);
 	}

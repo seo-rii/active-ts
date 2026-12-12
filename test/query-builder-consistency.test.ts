@@ -29,3 +29,20 @@ test('changing a plan from OR to a single filter retains global constraints', as
 		assert.equal(await query.count(), 1);
 	}
 });
+
+test('scalar aggregate helpers cannot silently replace a missing alias with zero or undefined', async () => {
+	class Record extends Model<Row> {}
+	defineModel<Row>('query_aliases').hooks({
+		beforeAggregate({ plan }) {
+			if (plan && 'aggregates' in plan) plan.aggregates[0].as = 'other';
+		}
+	}).attach(Record);
+	const store = new MemoryStoreAdapter();
+	const Bound = Record.use(createActiveTs({ stores: { default: store } }));
+	await store.seed('query_aliases', [{ id: 1, n: 5 }]);
+	const query = Bound.query();
+	for (const run of [() => query.count(), () => query.sum('n'), () => query.avg('n'),
+		() => query.min('n'), () => query.max('n')]) {
+		await assert.rejects(run, /aggregate alias/);
+	}
+});
