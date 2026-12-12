@@ -88,8 +88,7 @@ export class MemoryOutboxAdapter implements OutboxAdapter {
 	async deadLetter(failures: OutboxDeliveryFailure[]) {
 		const normalized = sanitizeOutboxDeliveryFailureBatch(failures, 'memory outbox dead-letter failures', true);
 		const events: OutboxEvent[] = [];
-		const existing = new Set<string>();
-		for (const event of this.deadLetters) SET_ADD.call(existing, event.id);
+		const existing = this.reservedIds();
 		for (let index = 0; index < normalized.length; index++) {
 			const event = outboxDeadLetterEvent(normalized[index]);
 			if (SET_HAS.call(existing, event.id)) {
@@ -101,9 +100,15 @@ export class MemoryOutboxAdapter implements OutboxAdapter {
 		for (const event of events) this.deadLetters[this.deadLetters.length] = event;
 	}
 
-	private assertAvailableIds(events: readonly OutboxEvent[], context: string) {
+	private reservedIds() {
 		const existing = new Set<string>();
 		for (const event of this.events) SET_ADD.call(existing, event.id);
+		for (const event of this.deadLetters) SET_ADD.call(existing, event.id);
+		return existing;
+	}
+
+	private assertAvailableIds(events: readonly OutboxEvent[], context: string) {
+		const existing = this.reservedIds();
 		const incoming = new Set<string>();
 		for (const event of events) {
 			if (SET_HAS.call(incoming, event.id)) {
