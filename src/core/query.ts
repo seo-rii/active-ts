@@ -1263,13 +1263,15 @@ export class QueryBuilder<TModel extends { data: any }, TData extends Record<str
 			'whereAny branches'
 		);
 		if (!flattened.length) throw new ActiveTsValidationError('whereAny() requires at least one branch.');
+		const pending: QueryPlan<TData>['or'] = [];
 		for (let index = 0; index < flattened.length; index++) {
 			const where = normalizeWhere(flattened[index]);
 			if (!where.length) {
 				throw new ActiveTsValidationError(`whereAny branches[${index}] requires at least one where condition.`);
 			}
-			this.plan.or.push({ where, or: [], sort: [], include: [] });
+			pending[index] = { where, or: [], sort: [], include: [] };
 		}
+		for (let index = 0; index < pending.length; index++) this.plan.or.push(pending[index]);
 		return this;
 	}
 
