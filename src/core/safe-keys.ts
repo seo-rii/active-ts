@@ -422,10 +422,12 @@ function isArrayIndexProperty(property: string, length: number) {
 	return Number.isSafeInteger(index) && index >= 0 && index < length;
 }
 
-export function cloneSafeData(value: any) {
+type CloneInfo = { hasEntityKey: boolean };
+
+export function cloneSafeData(value: any, info?: CloneInfo) {
 	assertSafeDataKeys(value);
 	const cloned = value === undefined ? value : structuredClone(value);
-	restoreActiveEntityKeyDescriptors(value, cloned, new WeakSet<object>());
+	restoreActiveEntityKeyDescriptors(value, cloned, new WeakSet<object>(), info);
 	pruneUndefinedObjectProperties(cloned);
 	assertSafeDataKeys(cloned);
 	return cloned;
@@ -439,7 +441,7 @@ export function cloneSafeDataWithoutActiveEntityKey(value: any) {
 	return cloned;
 }
 
-function restoreActiveEntityKeyDescriptors(source: unknown, target: unknown, seen: WeakSet<object>) {
+function restoreActiveEntityKeyDescriptors(source: unknown, target: unknown, seen: WeakSet<object>, info?: CloneInfo) {
 	if (!source || typeof source !== 'object' || !target || typeof target !== 'object') return;
 	if (
 		source instanceof Date ||
@@ -452,6 +454,9 @@ function restoreActiveEntityKeyDescriptors(source: unknown, target: unknown, see
 	WEAKSET_ADD.call(seen, source);
 	const entityKey = activeEntityKeyDescriptor(source);
 	if (entityKey) {
+		// A custom key can become a plain object on its first clone. Keep the
+		// second validation pass for these rows, including keys on nested data.
+		if (info) info.hasEntityKey = true;
 		defineDataProperty(target, ACTIVE_TS_ENTITY_KEY, cloneActiveEntityKeyValue(entityKey.value), {
 			enumerable: false,
 			configurable: entityKey.configurable,
@@ -462,7 +467,7 @@ function restoreActiveEntityKeyDescriptors(source: unknown, target: unknown, see
 		for (let index = 0; index < source.length; index++) {
 			const descriptor = OBJECT_GET_OWN_PROPERTY_DESCRIPTOR(source, String(index));
 			if (descriptor && 'value' in descriptor) {
-				restoreActiveEntityKeyDescriptors(descriptor.value, (target as unknown[])[index], seen);
+				restoreActiveEntityKeyDescriptors(descriptor.value, (target as unknown[])[index], seen, info);
 			}
 		}
 		WEAKSET_DELETE.call(seen, source);
@@ -471,7 +476,7 @@ function restoreActiveEntityKeyDescriptors(source: unknown, target: unknown, see
 	for (const key of OBJECT_GET_OWN_PROPERTY_NAMES(source)) {
 		const descriptor = OBJECT_GET_OWN_PROPERTY_DESCRIPTOR(source, key);
 		if (descriptor && 'value' in descriptor) {
-			restoreActiveEntityKeyDescriptors(descriptor.value, (target as Record<string, unknown>)[key], seen);
+			restoreActiveEntityKeyDescriptors(descriptor.value, (target as Record<string, unknown>)[key], seen, info);
 		}
 	}
 	WEAKSET_DELETE.call(seen, source);

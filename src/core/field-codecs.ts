@@ -22,11 +22,14 @@ function capturedSet<T>(values: readonly T[]) {
 }
 
 export function applyFieldCodecs(meta: ResolvedModelMeta, data: any, operation: 'read' | 'write') {
-	const next = cloneSafeData(data);
+	const info = { hasEntityKey: false };
+	const next = cloneSafeData(data, info);
+	let needsSnapshot = operation === 'write' || info.hasEntityKey;
 	for (const [field, codec] of meta.fieldCodecs) {
 		applyFieldCodec(next, meta, field, codec, operation);
+		needsSnapshot = true;
 	}
-	return cloneSafeData(next);
+	return needsSnapshot ? cloneSafeData(next) : next;
 }
 
 export function applyFieldCodecsForFields(
