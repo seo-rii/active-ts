@@ -46,3 +46,21 @@ test('scalar aggregate helpers cannot silently replace a missing alias with zero
 		await assert.rejects(run, /aggregate alias/);
 	}
 });
+
+test('rebinding preserves a subclass and resolves its original metadata in the new context', async () => {
+	class Record extends Model<Row> {}
+	defineModel<Row>('derived_context').attach(Record);
+	const store = new MemoryStoreAdapter();
+	const first = createActiveTs({ stores: { default: new MemoryStoreAdapter() } });
+	const second = createActiveTs({ stores: { default: store } });
+	class Derived extends Record.use(first) {
+		static banner = 'derived';
+		value() { return this.data.n; }
+	}
+	const Rebound = Derived.use(second).use(second);
+	assert.equal(Rebound.banner, 'derived');
+	await store.seed('derived_context', [{ id: 1, n: 5 }]);
+	const row = await Rebound.find(1).load();
+	assert.ok(row instanceof Derived);
+	assert.equal(row.value(), 5);
+});
