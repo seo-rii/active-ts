@@ -22,7 +22,7 @@ test('SQLite async descendants can use the root only after commit or rollback', 
 			const pending = store.transaction!(async (tx) => {
 				await tx.create(meta, 1, { id: 1, value: 'saved' });
 				await assert.rejects(store.get(meta, 1), /scoped SQLite transaction/);
-				await assert.rejects(store.close(), /inside its transaction/);
+				await assert.rejects(async () => store.close(), /inside its transaction/);
 				descendant = settled.then(async () => {
 					await assert.rejects(tx.get(meta, 1), /closed/);
 					assert.equal((await store.get(meta, 1))?.value, rollback ? undefined : 'saved');
