@@ -92,10 +92,9 @@ U+E000–U+FFFF (private use, compatibility ideographs, presentation and
 halfwidth/fullwidth forms, U+FFFD) and the other a supplementary character
 (U+10000 and above, such as most emoji). By code point `'\uFFFF' < '\u{10000}'`;
 in UTF-16, where a supplementary character starts with a surrogate from U+D800,
-`'\u{10000}' < '\uE000'`. Equality is unaffected. On those stores, such strings
-sort, page, and form `min`/`max` in code-point order, and a range filter whose
-operand and a stored value fall on opposite sides of that boundary includes or
-omits the value differently from Memory. The per-adapter details follow the
+`'\u{10000}' < '\uE000'`. Equality is unaffected. Native string comparisons on
+those stores use code-point order. In-process scan fallbacks use UTF-16 order.
+The per-adapter details follow the
 portable `orderBy()` notes under [aggregate optimization](#aggregate-optimization).
 `runStoreAdapterDifferentialContract()` skips the cases that depend on it
 unless both adapters declare it.
@@ -1652,6 +1651,14 @@ helpers by default; opt into the filtered `query()` fallback only with
 const total = await Account.query().where('score', '>=', 10).sum('score');
 ```
 
+Memory and SQLite scale numeric inputs before accumulating sums and averages
+to reduce intermediate overflow. Memory also compensates for rounding during
+cancellation. SQLite materializes matching rows within the aggregate statement
+to compute a scale from the row count. These helpers return floating-point
+numbers. Rounding can vary by backend and input order, so use a tolerance
+appropriate for your data when comparing results. Public aggregate helpers
+reject sums outside the finite number range.
+
 Built-in optimized paths:
 
 - memory computes aggregates without incrementing query stats
@@ -1738,10 +1745,12 @@ fields. MongoDB's native ordering for missing, null, arrays, objects, and mixed
 scalar values differs from active-ts' portable comparator, so declare sortable
 scalar fields with `fieldType()`.
 
-MongoDB's simple collation compares strings by their UTF-8 bytes, which is
-Unicode code-point order, so its sorts, range filters, and `$min`/`$max`
-aggregates place U+E000–U+FFFF above supplementary characters
-(`utf16StringOrder: false`). MongoDB has no portable cursors.
+MongoDB's simple collation uses Unicode code-point order for native sorts
+and range filters, so U+E000 sorts before U+10000 (`utf16StringOrder: false`).
+Portable `min` and `max` require `allowAggregateScanFallback: true`. The adapter
+applies the filters in MongoDB and reduces the returned rows in JavaScript.
+For those same two strings the minimum is U+10000 and the maximum is U+E000.
+MongoDB has no portable cursors.
 
 Datastore typed `min`/`max` with a non-null `!=` operand requires
 `allowAggregateScanFallback: true` unless another predicate already excludes

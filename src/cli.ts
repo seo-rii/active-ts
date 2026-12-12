@@ -60,7 +60,7 @@ async function main() {
 	const name = options.name ?? `migration-${dateIsoString(new Date()).replace(/[:.]/g, '-')}`;
 	const mod = (await import(pathToFileURL(configPath).href)) as ConfigModule;
 	let dispose: (() => Promise<void> | void) | undefined;
-	let commandError: unknown;
+	let commandFailed = false;
 	try {
 		const namedCleanup = firstDefined(
 			cliConfigValue(mod, 'dispose', 'Config module'),
@@ -96,10 +96,10 @@ async function main() {
 		if (subcommand === 'diff') printJson(migration.plans);
 		else printJson(migration);
 	} catch (error) {
-		commandError = error;
+		commandFailed = true;
 		throw error;
 	} finally {
-		await runCliCleanup(dispose, commandError);
+		await runCliCleanup(dispose, commandFailed);
 	}
 }
 
@@ -203,12 +203,12 @@ function resolveCliCleanup(context: unknown, cleanup: unknown) {
 	return undefined;
 }
 
-async function runCliCleanup(dispose: (() => Promise<void> | void) | undefined, commandError: unknown) {
+async function runCliCleanup(dispose: (() => Promise<void> | void) | undefined, commandFailed: boolean) {
 	if (!dispose) return;
 	try {
 		await dispose();
 	} catch (error) {
-		if (commandError !== undefined) {
+		if (commandFailed) {
 			console.error(`active-ts cleanup failed after command error: ${safeErrorMessage(error)}`);
 			return;
 		}

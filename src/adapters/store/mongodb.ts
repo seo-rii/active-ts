@@ -239,8 +239,12 @@ function mongoWhereCondition(where: QueryPlan['where'][number]) {
 	if (where.op === 'arrayContains') return mongoFieldCondition(field, { $elemMatch: { $eq: where.value } });
 	if (where.op === 'textContains' || where.op === 'jsonContains')
 		throw new ActiveTsValidationError(`MongoDB operator "${where.op}" is not enabled by the portable adapter.`);
-	if (where.op === 'startsWith')
-		return mongoScalarFieldCondition(field, { $type: 'string', $regex: new RegExp(`^${escapeStringRegexp(String(where.value))}`) });
+	if (where.op === 'startsWith') {
+		// BSON encodes a regexp pattern as a C string. Escape embedded NULs
+		// after escaping the literal prefix so user backslashes stay literal.
+		const prefix = escapeStringRegexp(String(where.value)).replaceAll('\0', '\\x00');
+		return mongoScalarFieldCondition(field, { $type: 'string', $regex: new RegExp(`^${prefix}`) });
+	}
 	throw new ActiveTsValidationError(`MongoDB operator "${where.op}" is not allowed.`);
 }
 
@@ -1123,14 +1127,30 @@ export async function createMongoStoreAdapter(options: MongoStoreOptions): Promi
 					normalizeStoreSchemaApplyOptions(applyOptions, 'MongoDB schema apply options');
 					const safeModels = normalizeSchemaModels(models, 'MongoDB schema models');
 					const plan = await adapter.schema!.plan(safeModels);
+					const pending = new Map<string, SchemaPlan['changes']>();
+					for (const change of plan.changes) {
+						const changes: SchemaPlan['changes'] = MAP_GET.call(pending, change.target) ?? [];
+						changes[changes.length] = change;
+						MAP_SET.call(pending, change.target, changes);
+					}
 					for (const model of safeModels) {
-						await mongoMethod(db, 'createCollection', 'MongoDB db.createCollection')(
-							assertSafeMongoCollectionName(model.name)
-						).catch((error: unknown) => {
-							if (isMongoNamespaceExistsError(error)) return undefined;
-							throw error;
-						});
-						for (const index of model.indexes) {
+						let changes: SchemaPlan['changes'] | undefined = MAP_GET.call(pending, model.name);
+						if (!changes) continue;
+						if (changes[0].type === 'create-collection') {
+							try {
+								await mongoMethod(db, 'createCollection', 'MongoDB db.createCollection')(
+									assertSafeMongoCollectionName(model.name)
+								);
+							} catch (error) {
+								if (!isMongoNamespaceExistsError(error)) throw error;
+								// A concurrent creator may have used a view, a different
+								// collation, or indexes incompatible with this model.
+								changes = (await adapter.schema!.plan([model])).changes;
+								if (changes[0]?.type === 'create-collection') throw error;
+							}
+						}
+						for (const index of changes) {
+							if (index.type !== 'create-index') continue;
 							const options: { name: string; unique?: true } = { name: assertSafeMongoIndexName(index.name) };
 							if (index.unique === true) options.unique = true;
 							await mongoMethod(collection(model), 'createIndex', 'MongoDB collection.createIndex')(

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { access, mkdtemp, writeFile } from 'node:fs/promises';
+import { access, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { promisify } from 'node:util';
 import { pathToFileURL } from 'node:url';
 import os from 'node:os';
@@ -503,6 +503,24 @@ export default new Promise((_resolve, reject) => {
 		}
 	);
 	await access(disposeMarker);
+});
+
+test('schema CLI preserves falsy command rejections when cleanup also fails', async (t) => {
+	const dir = await mkdtemp(path.join(os.tmpdir(), 'active-ts-cli-falsy-'));
+	t.after(() => rm(dir, { recursive: true, force: true }));
+	const config = path.join(dir, 'active-ts.config.mjs');
+	for (const reason of ['undefined', 'null', 'false', '0']) {
+		await writeFile(config, `
+export function dispose() { throw new Error('cleanup-failed'); }
+export default Promise.reject(${reason});
+`);
+		await assert.rejects(exec(process.execPath, [cli, 'schema', 'diff', '--config', config]), (error: any) => {
+			assert.equal(error.code, 1);
+			assert.match(error.stderr, /cleanup failed after command error: cleanup-failed/);
+			assert.equal(error.stderr.trim().split('\n').at(-1), reason);
+			return true;
+		});
+	}
 });
 
 test('schema CLI waits for async context readiness before planning', async () => {

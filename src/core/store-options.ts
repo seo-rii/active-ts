@@ -1916,8 +1916,14 @@ function normalizeStoreQueryBranches(value: unknown, context: string, diagnostic
 function normalizeStoreSortList(value: unknown, context: string, fieldContext?: string) {
 	const sorts = arrayOrEmpty(value, context);
 	const normalized: QueryPlan['sort'] = [];
+	const fields = new Set<string>();
 	for (let index = 0; index < sorts.length; index++) {
-		normalized[index] = normalizeStoreSort(sorts[index], `${context}[${index}]`, fieldContext);
+		const sort = normalizeStoreSort(sorts[index], `${context}[${index}]`, fieldContext);
+		// A later comparison of the same field can only tie. Keep the first
+		// direction when a backend serializes the order into a keyed object.
+		if (SET_HAS.call(fields, sort.field)) continue;
+		SET_ADD.call(fields, sort.field);
+		normalized[normalized.length] = sort;
 	}
 	return normalized;
 }

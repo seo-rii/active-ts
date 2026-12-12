@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { MongoError, ReadConcern, ReadPreference, WriteConcern } from 'mongodb';
+import { BSON, MongoError, ReadConcern, ReadPreference, WriteConcern } from 'mongodb';
 import type { ResolvedModelMeta } from '../src/index.js';
 import {
 	ActiveTsCommittedTransactionError,
@@ -9,6 +9,7 @@ import {
 	ActiveTsNotFoundError,
 	ActiveTsUnknownTransactionOutcomeError,
 	ActiveTsValidationError,
+	MemoryStoreAdapter,
 	Model,
 	createActiveTs,
 	defineModel
@@ -1105,7 +1106,7 @@ test('MongoDB adapter direct array paths ignore patched Array transforms', async
 	assert.deepEqual(pipelineAggregateResult, { total: 10 });
 	assert.deepEqual((aggregatePipeline as any[])[1].$group.total, { $sum: '$score' });
 	assert.deepEqual((schemaPlan as any).changes, []);
-	assert.deepEqual(createIndexSpec, { handle: 1 });
+	assert.equal(createIndexSpec, undefined);
 	assert.deepEqual(findFilter, {});
 });
 
@@ -1136,6 +1137,42 @@ test('MongoDB schema indexes preserve descending directions', async () => {
 	assert.deepEqual(createIndexCalls, [
 		{ keys: { handle: 1, score: -1 }, options: { name: 'handle_score_direction' } }
 	]);
+});
+
+test('MongoDB prefix filters retain embedded NULs through BSON serialization', async () => {
+	let pattern!: RegExp;
+	const store = await mongoAdapter({
+		find(filter: object) {
+			pattern = BSON.deserialize(BSON.serialize(filter)).$and[2].handle.$regex;
+			return { toArray: async () => [] };
+		}
+	});
+	for (const value of ['a\0b', '\0' + '12', 'a\\x00b', '.\\\0*']) {
+		await store.query(meta, { where: [{ field: 'handle', op: 'startsWith', value }], or: [], include: [], sort: [] });
+		assert.ok(pattern.test(`${value}rest`));
+		assert.equal(pattern.test(`other${value}`), false);
+		assert.equal(pattern.test(value.includes('\0') ? value.replace('\0', '\\x00') : 'a\0b'), false);
+	}
+});
+
+test('MongoDB string extrema use the same UTF-16 order as Memory after a scan', async () => {
+	const rows = [{ id: 1, handle: '\uE000' }, { id: 2, handle: '\u{10000}' }];
+	const collection = {
+		find: () => ({ toArray: async () => rows.map((row) => ({ ...row, _id: `number:${row.id}` })) })
+	};
+	const plan = { where: [], or: [], aggregates: [
+		{ op: 'min' as const, as: 'low', field: 'handle' },
+		{ op: 'max' as const, as: 'high', field: 'handle' }
+	] };
+	const model: ResolvedModelMeta = { ...meta, fieldTypes: new Map([['handle', 'string']]) };
+	const memory = new MemoryStoreAdapter();
+	for (const row of rows) await memory.create(model, row.id, row);
+	const strict = await mongoAdapter(collection);
+	await assert.rejects(strict.aggregate!(model, plan), /allowAggregateScanFallback/);
+	const mongo = await mongoAdapter(collection, [{ name: model.name }], { allowAggregateScanFallback: true });
+	const actual = await mongo.aggregate!(model, plan);
+	assert.deepEqual(actual, { low: '\u{10000}', high: '\uE000' });
+	assert.deepEqual(actual, await memory.aggregate(model, plan));
 });
 
 test('MongoDB limited direct queries report more with lookahead rows without cursor support', async () => {
@@ -1775,8 +1812,40 @@ test('MongoDB schema planning rejects same-name collection views', async () => {
 	assert.equal(indexesCalls, 0);
 });
 
+test('MongoDB schema apply skips matching collections and indexes, including after a creation race', async () => {
+	let existing: unknown[] = [{ name: meta.name }];
+	let competing = { name: meta.name, type: 'collection' };
+	const writes: string[] = [];
+	const db = {
+		listCollections: () => ({ toArray: async () => existing }),
+		async createCollection() {
+			writes.push('collection');
+			existing = [competing];
+			throw Object.assign(new Error('already exists'), { code: 48 });
+		},
+		collection: () => ({
+			indexes: async () => [{ name: 'handle_idx', key: { handle: 1 } }],
+			async createIndex(_keys: unknown, options: { name: string }) { writes.push(options.name); }
+		})
+	};
+	const adapter = await createMongoStoreAdapter({ dbName: 'test', client: { db: () => db } });
+	const apply = () => adapter.schema!.apply([meta], { mode: 'safe' });
+	assert.deepEqual((await apply()).changes, []);
+	assert.deepEqual(writes, []);
+	await adapter.schema!.apply([{ ...meta, indexes: [...meta.indexes, { name: 'score_idx', fields: ['score'] }] }], { mode: 'safe' });
+	assert.deepEqual(writes, ['score_idx']);
+	existing = [];
+	await apply();
+	assert.deepEqual(writes, ['score_idx', 'collection']);
+	existing = [];
+	competing = { name: meta.name, type: 'view' };
+	await assert.rejects(apply(), /expected collection/);
+	assert.deepEqual(writes, ['score_idx', 'collection', 'collection']);
+});
+
 test('MongoDB schema apply only ignores namespace-exists collection errors', async () => {
 	let createError: unknown = Object.assign(new Error('already exists'), { code: 48 });
+	let raced = false;
 	let createIndexCalls = 0;
 	const adapter = await createMongoStoreAdapter({
 		dbName: 'test',
@@ -1789,10 +1858,15 @@ test('MongoDB schema apply only ignores namespace-exists collection errors', asy
 					}
 				}),
 				createCollection: async () => {
+					raced = true;
 					if (createError) throw createError;
 				},
 				listCollections: () => ({
-					toArray: async () => [],
+					toArray: async () => {
+						const rows = raced ? [{ name: meta.name }] : [];
+						raced = false;
+						return rows;
+					},
 					map: () => ({
 						toArray: async () => []
 					})
@@ -1806,6 +1880,7 @@ test('MongoDB schema apply only ignores namespace-exists collection errors', asy
 
 	createError = new Error('permission denied');
 	await assert.rejects(() => adapter.schema!.apply([meta], { mode: 'safe' }), /permission denied/);
+	raced = false;
 
 	createError = Object.assign(new Error('named namespace exists'), { codeName: 'NamespaceExists' });
 	await adapter.schema!.apply([meta], { mode: 'safe' });

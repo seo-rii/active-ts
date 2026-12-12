@@ -1,10 +1,34 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Model, defineModel, createActiveTs, MemoryStoreAdapter, aggregateRows } from '../src/index.js';
+import { createSqliteStoreAdapter } from '../src/adapters/store/sqlite.js';
 
 type RowData = { id: number; value: number | null };
 class AverageRow extends Model<RowData> {}
 defineModel<RowData>('finite_average_overflow').id('id').fieldType('value', 'number').attach(AverageRow);
+
+test('Memory and SQLite sums retain finite residuals after cancellation and reject true overflow', async (t) => {
+	const sqlite = await createSqliteStoreAdapter();
+	t.after(() => sqlite.close());
+	for (const store of [new MemoryStoreAdapter(), sqlite]) {
+		const context = createActiveTs({ stores: { default: store } });
+		if (store === sqlite) await sqlite.schema!.apply([context.meta(AverageRow)], { mode: 'safe' });
+		const Row = AverageRow.use(context);
+		const max = Number.MAX_VALUE;
+		for (const [values, expected] of [
+			[[max, max, -max], max], [[-max, -max, max], -max],
+			[[1e308, 1e308, -1e308], 1e308], [[1e308, -1e308, 1e308], 1e308],
+			[[1e16, 1, -1e16], 1], [[1e16, -1e16, 1], 1],
+			[[max, Number.MIN_VALUE, -max], Number.MIN_VALUE],
+			[[null, null], 0], [[], 0], [[max, max], Infinity]
+		] as Array<[Array<number | null>, number]>) {
+			for (const [id, value] of values.entries()) await Row.create({ id, value });
+			if (Number.isFinite(expected)) assert.equal(await Row.sum('value'), expected, `${store.kind} ${values}`);
+			else await assert.rejects(Row.sum('value'), /finite/);
+			for (const id of values.keys()) await store.delete(context.meta(AverageRow), id);
+		}
+	}
+});
 
 test('public averages remain finite when summing finite values would overflow', async () => {
 	const Row = AverageRow.use(createActiveTs({ stores: { default: new MemoryStoreAdapter() } }));

@@ -1,7 +1,7 @@
 import { ActiveTsValidationError } from './errors.js';
 import { assertDenseArrayItems, assertSafeFieldPath, defineDataProperty } from './safe-keys.js';
 import { dateTime } from './date-intrinsics.js';
-import { MAP_ENTRIES, MAP_GET, MAP_SET, SET_ADD, SET_HAS } from './collection-intrinsics.js';
+import { MAP_GET, SET_ADD, SET_HAS } from './collection-intrinsics.js';
 import type { AggregateOperator, AggregateResult, AggregateSpec, FieldType, ResolvedModelMeta } from './types.js';
 
 const AGGREGATE_OPERATORS = capturedSet<AggregateOperator>(['count', 'sum', 'avg', 'min', 'max']);
@@ -239,42 +239,30 @@ export function aggregateRows(rows: any[], specs: AggregateSpec[]) {
 	const result = defaultAggregateResult(safeSpecs);
 	// Scaling by the row count bounds the sum without discarding small values
 	// merely because another row has a much larger exponent.
-	const averageScale = 2 ** Math.ceil(Math.log2(Math.max(1, safeRows.length)));
-	const avgState = new Map<string, { sum: number; correction: number; remainder: number; count: number }>();
+	const scale = 2 ** Math.ceil(Math.log2(Math.max(1, safeRows.length)));
 
 	for (const spec of safeSpecs) {
 		if (spec.op === 'count') {
 			result[spec.as] = safeRows.length;
 			continue;
 		}
+		let sum = 0, correction = 0, remainder = 0, count = 0;
 		for (let index = 0; index < safeRows.length; index++) {
 			const row = safeRows[index];
 			const value = valueFor(row, spec.field!);
 			if (value === undefined || value === null) continue;
-			if (spec.op === 'sum') {
-				result[spec.as] = Number(result[spec.as] ?? 0) + numberValue(value, spec);
-			} else if (spec.op === 'avg') {
-				const state = (MAP_GET.call(avgState, spec.as) as {
-					sum: number; correction: number; remainder: number; count: number;
-				} | undefined) ?? {
-					sum: 0,
-					correction: 0,
-					remainder: 0,
-					count: 0
-				};
+			if (spec.op === 'sum' || spec.op === 'avg') {
 				const numeric = numberValue(value, spec);
-				// Normalize before adding so finite inputs cannot overflow the sum.
-				const term = numeric / averageScale;
+				// Use the same scaled, compensated reduction for sums and averages.
 				// Power-of-two division is exact except for subnormal rounding.
-				// Keep that residue in the original units until after cancellation.
-				state.remainder += numeric - term * averageScale;
-				const sum = state.sum + term;
-				state.correction += Math.abs(state.sum) >= Math.abs(term)
-					? (state.sum - sum) + term
-					: (term - sum) + state.sum;
-				state.sum = sum;
-				state.count++;
-				MAP_SET.call(avgState, spec.as, state);
+				const term = numeric / scale;
+				remainder += numeric - term * scale;
+				const next = sum + term;
+				correction += Math.abs(sum) >= Math.abs(term)
+					? (sum - next) + term
+					: (term - next) + sum;
+				sum = next;
+				count++;
 			} else if (spec.op === 'min') {
 				const comparable = comparableValue(value, spec);
 				if (
@@ -293,13 +281,13 @@ export function aggregateRows(rows: any[], specs: AggregateSpec[]) {
 				}
 			}
 		}
-	}
-
-	for (const [as, state] of MAP_ENTRIES.call(avgState)) {
-		const sum = (state.sum + state.correction) * averageScale;
-		result[as] = Number.isFinite(sum)
-			? (sum + state.remainder) / state.count
-			: (state.sum / state.count + state.correction / state.count) * averageScale + state.remainder / state.count;
+		if (count > 0) {
+			const total = (sum + correction) * scale;
+			if (spec.op === 'sum') result[spec.as] = total + remainder;
+			else result[spec.as] = Number.isFinite(total)
+				? (total + remainder) / count
+				: (sum / count + correction / count) * scale + remainder / count;
+		}
 	}
 	return result;
 }
