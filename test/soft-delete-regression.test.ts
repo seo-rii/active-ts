@@ -1083,3 +1083,19 @@ test('soft-delete final guard trust ignores polluted WeakSet methods', () => {
 		Object.defineProperty(WeakSet.prototype, 'add', weakSetAdd);
 	}
 });
+
+test('soft delete and restore require validation to preserve the requested marker', async () => {
+	type Data = { id: number; status: { gone?: string | null } };
+	class Record extends Model<Data> {}
+	defineModel<Data>('validated_delete_marker')
+		.validate((input) => ({ id: (input as Data).id, status: {} }))
+		.attach(Record);
+	const store = new MemoryStoreAdapter();
+	const context = createActiveTs({ stores: { default: store } });
+	const rows = [{ id: 1, status: {} }, { id: 2, status: { gone: '2026-01-01T00:00:00.000Z' } }];
+	await store.seed('validated_delete_marker', rows);
+	await assert.rejects(() => softDelete(Record, 1, context, { field: 'status.gone' }), /status.gone/);
+	await assert.rejects(() => restore(Record, 2, context, { field: 'status.gone' }), /status.gone/);
+	assert.deepEqual(store.dump('validated_delete_marker'), rows);
+	assert.equal(store.stats.update, 0);
+});

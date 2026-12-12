@@ -10,6 +10,7 @@ import {
 	ActiveTsValidationError,
 	safeErrorMessage
 } from './errors.js';
+import { assertSoftDeleteMarker } from './soft-delete-guard.js';
 import { LazyRef } from './lazy-ref.js';
 import { isPartialModel } from './partial-model.js';
 import { findTypedViewDetails, type TypedView } from './typed-view.js';
@@ -549,6 +550,7 @@ export abstract class Model<TData extends Record<string, any> = Record<string, a
 				throw new ActiveTsValidationError(`Validation cannot change the versioned update for ${meta.name}.`);
 			}
 		}
+		assertSoftDeleteMarker(this, data);
 		assertReplaceableDataTarget(this.data, data, `${meta.name} model data`, true);
 		assertDatastoreWriteMatchesScopedAncestor(
 			meta,
