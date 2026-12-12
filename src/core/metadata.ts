@@ -612,7 +612,15 @@ function freezeMetadataMap<K, V>(map: ReadonlyMap<K, V>, freezeValue?: (value: V
 	if (freezeValue) {
 		for (const value of MAP_VALUES.call(map)) freezeValue(value);
 	}
-	freezeCollectionMutators(map, ['set', 'delete', 'clear'], 'Cannot mutate resolved model metadata collection.');
+	// Resolved maps are fresh copies. Unlike a caller's static schema, they
+	// have no own mutators to inspect or preserve. Reuse only the descriptor.
+	const descriptor = Object.create(null) as PropertyDescriptor;
+	for (const method of ['set', 'delete', 'clear']) {
+		descriptor.value = () => {
+			throw new TypeError('Cannot mutate resolved model metadata collection.');
+		};
+		Object.defineProperty(map, method, descriptor);
+	}
 	return Object.freeze(map);
 }
 

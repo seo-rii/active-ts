@@ -703,6 +703,33 @@ test('resolved model metadata containers are immutable', () => {
 	assert.equal(context.meta(Account).relations.get('rank')?.foreignKey, 'id');
 });
 
+test('resolved metadata maps are cached per context and reject all mutators', () => {
+	const config = { stores: { default: new MemoryStoreAdapter() } };
+	const context = createActiveTs(config);
+	const meta = context.meta(Account);
+	const other = createActiveTs(config).meta(Account);
+	assert.equal(context.meta(Account), meta);
+	assert.notEqual(other, meta);
+
+	for (const key of ['relations', 'views', 'policies', 'scopes', 'fieldCodecs', 'fieldTypes'] as const) {
+		const map = meta[key];
+		assert.notEqual(map, other[key], key);
+		assert.equal(Object.isFrozen(map), true, key);
+		for (const method of ['set', 'delete', 'clear']) {
+			const descriptor = Object.getOwnPropertyDescriptor(map, method);
+			assert.ok(descriptor, `${key}.${method}`);
+			assert.notEqual(descriptor.value, Object.getOwnPropertyDescriptor(other[key], method)?.value);
+			assert.equal(descriptor.enumerable, false);
+			assert.equal(descriptor.configurable, false);
+			assert.equal(descriptor.writable, false);
+			assert.throws(
+				() => descriptor.value.call(map, 'late', null),
+				new TypeError('Cannot mutate resolved model metadata collection.')
+			);
+		}
+	}
+});
+
 test('aggregates queries through optimized store path', async () => {
 	const { store } = setup();
 	await store.seed('account', [
