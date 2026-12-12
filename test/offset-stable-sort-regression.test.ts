@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createDatastoreStoreAdapter } from '../src/adapters/store/datastore.js';
 import { createFirestoreStoreAdapter } from '../src/adapters/store/firestore.js';
+import { createMongoStoreAdapter } from '../src/adapters/store/mongodb.js';
 import { MemoryStoreAdapter, type QueryPlan, type ResolvedModelMeta } from '../src/index.js';
 
 const meta: ResolvedModelMeta = { model: class {}, name: 'offset_stable_sort', store: 'default', idField: 'id',
@@ -57,6 +58,29 @@ function firestoreClient() {
 	});
 	return { client: { collection: () => query({ order: [], offset: 0 }), getAll: async () => [], runTransaction: async () => undefined }, orders };
 }
+
+test('redundant sort keys keep their first direction on MongoDB and Memory pages', async () => {
+	const sort: QueryPlan['sort'] = [{ field: 'score', direction: 'asc' }, { field: 'id', direction: 'desc' }];
+	const plan: QueryPlan = { where: [], or: [], sort: [...sort, { field: 'score', direction: 'desc' }], include: [], limit: 1 };
+	let order: unknown;
+	const cursor = {
+		sort(value: unknown) { order = value; return this; },
+		limit() { return this; },
+		async toArray() { return []; }
+	};
+	const mongo = await createMongoStoreAdapter({
+		dbName: 'test', client: { db: () => ({ collection: () => ({ find: () => cursor }) }) }
+	});
+	await mongo.query(meta, plan);
+	assert.deepEqual(order, { score: 1, id: -1 });
+	const memory = new MemoryStoreAdapter();
+	for (const row of rows) await memory.create(meta, row.id, row);
+	const first = await memory.query(meta, plan);
+	assert.equal(first.list[0].id, 3);
+	assert.ok(first.cursor);
+	assert.equal((await memory.query(meta, { ...plan, sort, cursor: first.cursor })).list[0].id, 10);
+	assert.equal(plan.sort.length, 3);
+});
 
 test('sorted offset pages break ties by id on Datastore and Firestore', async () => {
 	const memory = new MemoryStoreAdapter();
