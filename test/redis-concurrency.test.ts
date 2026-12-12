@@ -68,3 +68,20 @@ test('Redis maxConcurrency validates data properties before creating a client', 
 	await assert.rejects(createRedisValkeyCacheAdapter({ get maxConcurrency() { read = true; return 2; } }), /data property/);
 	assert.equal(read, false);
 });
+
+test('Redis script batches validate every physical version key before the first command', async () => {
+	const fixture = clientFixture();
+	const adapter = await createRedisValkeyCacheAdapter({ client: fixture.client, maxConcurrency: 1 });
+	const long = 'x'.repeat(3063);
+	assert.equal(adapter.codecKey!(long).length, 4095);
+	for (const operation of [
+		() => adapter.setMany([['a', 1], [long, 2]]),
+		() => adapter.setManyVersioned!([['a', 1, 'v'], [long, 2, 'v']]),
+		() => adapter.getManyVersioned!(['a', long]),
+		() => adapter.deleteMany(['a', long]),
+		() => adapter.invalidateMany!(['a', long])
+	]) {
+		await assert.rejects(operation(), /physical cache version key/);
+		assert.equal(fixture.state().calls, 0);
+	}
+});

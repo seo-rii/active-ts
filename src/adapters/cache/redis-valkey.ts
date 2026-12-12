@@ -139,7 +139,11 @@ export async function createRedisValkeyCacheAdapter(options: RedisValkeyOptions 
 	const maxConcurrency = options.maxConcurrency ?? 16;
 	const prefix = normalizePrefix(options.prefix);
 	const key = (raw: string) => redisValkeyPhysicalKey(prefix, assertSafeCacheKey(raw, 'redis-valkey cache key'));
-	const versionKey = (raw: string) => redisValkeyVersionKey(key(raw));
+	// Build both keys when planning the batch, before any script can run.
+	const scriptKeys = (raw: string) => {
+		const physical = key(raw);
+		return [physical, redisValkeyVersionKey(physical)];
+	};
 	const encode = async (entryKey: string, value: any) => {
 		const physicalKey = key(entryKey);
 		const encoded = !codec ? pack(value) : normalizeRedisValkeyEncodedPayload(
@@ -169,10 +173,10 @@ export async function createRedisValkeyCacheAdapter(options: RedisValkeyOptions 
 	const invalidateVersionedKeys = async (keys: string[]) => {
 		const tasks: Array<() => Promise<void>> = [];
 		for (let index = 0; index < keys.length; index++) {
-			const entryKey = keys[index];
+			const physicalKeys = scriptKeys(keys[index]);
 			tasks[index] = async () => {
 				const reply = await client.eval!(INVALIDATE_SCRIPT, {
-					keys: [key(entryKey), versionKey(entryKey)],
+					keys: physicalKeys,
 					arguments: [createRedisVersionToken(), String(VERSION_TOMBSTONE_TTL_SECONDS)]
 				});
 				if (reply !== 1) {
@@ -213,10 +217,10 @@ export async function createRedisValkeyCacheAdapter(options: RedisValkeyOptions 
 				}
 				const tasks: Array<() => Promise<void>> = [];
 				for (let index = 0; index < entries.length; index++) {
-					const entryKey = entries[index][0];
+					const physicalKeys = scriptKeys(entries[index][0]);
 					tasks[index] = async () => {
 						const reply = await client.eval!(UNCONDITIONAL_SET_SCRIPT, {
-							keys: [key(entryKey), versionKey(entryKey)],
+							keys: physicalKeys,
 							arguments: [
 								encoded[index],
 								ttl === undefined ? '' : String(Math.ceil(ttl)),
@@ -264,9 +268,10 @@ export async function createRedisValkeyCacheAdapter(options: RedisValkeyOptions 
 			const tasks: Array<() => Promise<{ value: any | undefined; version: string }>> = [];
 			for (let index = 0; index < keys.length; index++) {
 				const entryKey = keys[index];
+				const physicalKeys = scriptKeys(entryKey);
 				tasks[index] = async () => {
 					const reply = assertRedisVersionedGetResult(await client.eval!(VERSIONED_GET_SCRIPT, {
-						keys: [key(entryKey), versionKey(entryKey)],
+						keys: physicalKeys,
 						arguments: [createRedisVersionToken(), String(VERSION_TOMBSTONE_TTL_SECONDS)]
 					}));
 					return {
@@ -288,9 +293,10 @@ export async function createRedisValkeyCacheAdapter(options: RedisValkeyOptions 
 			const tasks: Array<() => Promise<boolean>> = [];
 			for (let index = 0; index < entries.length; index++) {
 				const [entryKey, , expectedVersion] = entries[index];
+				const physicalKeys = scriptKeys(entryKey);
 				tasks[index] = async () => {
 					const reply = await client.eval!(VERSIONED_SET_SCRIPT, {
-						keys: [key(entryKey), versionKey(entryKey)],
+						keys: physicalKeys,
 						arguments: [
 							expectedVersion,
 							encoded[index],
