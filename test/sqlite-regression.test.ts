@@ -87,6 +87,39 @@ test('SQLite injected connections remain caller-owned after adapter close', asyn
 	} finally { database.close(); }
 });
 
+test('SQLite schema and operations stay in main when a TEMP table shadows a model', async () => {
+	const database = new DatabaseSync(':memory:');
+	const store = await createSqliteStoreAdapter({ database });
+	const model = metadata('notes', { indexes: [{ name: 'by_email', fields: ['email'], unique: true }] });
+	try {
+		// The caller owns this table. Its data must neither affect schema checks
+		// nor receive writes intended for the persistent model.
+		database.exec(`CREATE TEMP TABLE notes (id TEXT, data TEXT);
+			INSERT INTO temp.notes VALUES ('number:1', '{"id":1,"email":{}}')`);
+		await store.schema!.apply([model], { mode: 'safe' });
+		assert.deepEqual((await store.schema!.plan([model])).changes, []);
+		assert.equal(await store.get(model, 1), null);
+		const row = { id: 1, email: 'one', version: 1 };
+		await store.create(model, 1, row);
+		await assert.rejects(store.create(model, 2, { id: 2, email: 'one' }), ActiveTsConflictError);
+		assert.deepEqual(await store.getMany(model, [1, 2]), [row, null]);
+		assert.deepEqual((await store.query(model, emptyPlan)).list, [row]);
+		assert.deepEqual(await store.aggregate!(model, {
+			where: [], or: [], aggregates: [{ op: 'count', as: 'count' }]
+		}), { count: 1 });
+		await store.update(model, 1, { ...row, version: 2 }, { expectedVersion: 1 });
+		assert.equal((await store.get(model, 1))?.version, 2);
+		await store.delete(model, 1, { expectedVersion: 2 });
+		await assert.rejects(store.delete(model, 1, { expectedVersion: 2 }), ActiveTsNotFoundError);
+		await assert.rejects(store.update(model, 1, row), ActiveTsNotFoundError);
+		assert.equal(database.prepare('SELECT count(*) AS n FROM main.notes').get()!.n, 0);
+		assert.equal(database.prepare('SELECT data FROM temp.notes').get()!.data, '{"id":1,"email":{}}');
+	} finally {
+		await store.close();
+		database.close();
+	}
+});
+
 test('SQLite CRUD preserves typed IDs, duplicate batch order and missing rows', async (t) => {
 	const { store, model } = await fixture(t);
 	await store.create(model, 1, { id: 1, score: 2, nested: { label: 'number' } });
