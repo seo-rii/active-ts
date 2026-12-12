@@ -1733,6 +1733,39 @@ test('forked contexts validate own adapter registry overrides', () => {
 	assert.throws(() => (context as any).fork(inherited), /fork config must be a plain object/);
 });
 
+test('each registration snapshots own methods without invoking inherited setters', async () => {
+	const store: StoreAdapter = {
+		kind: 'request-store',
+		async get(_model, id) {
+			assert.equal(this, store);
+			return { id, value: 'first' };
+		},
+		getMany: async () => [],
+		query: async () => ({ list: [], more: false }),
+		create: async () => {},
+		update: async () => {},
+		delete: async () => {}
+	};
+	Object.setPrototypeOf(store, {
+		cacheScope: 'inherited',
+		set get(_value: unknown) {
+			assert.fail('copying an own method invoked the prototype setter');
+		}
+	});
+	Object.defineProperty(store, '__proto__', { value: null, enumerable: true });
+
+	const first = createActiveTs({ stores: { default: store } });
+	store.get = async (_model, id) => ({ id, value: 'second' });
+	const second = createActiveTs({ stores: { default: store } });
+	const meta = first.meta(PlannerContextConfigRecord);
+	assert.equal(first.store('default').cacheScope, 'inherited');
+	assert.deepEqual(await first.store('default').get(meta, 1), { id: 1, value: 'first' });
+	assert.deepEqual(await second.store('default').get(meta, 1), { id: 1, value: 'second' });
+
+	Object.defineProperty(store, 'get', { enumerable: false });
+	assert.throws(() => createActiveTs({ stores: { default: store } }), /\.get must be enumerable/);
+});
+
 test('context snapshots registered adapter methods', async () => {
 	const store = {
 		kind: 'snapshot-store',

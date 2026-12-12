@@ -430,7 +430,8 @@ function snapshotAdapterRegistrationObject(value: unknown, context: string): obj
 		throw new ActiveTsConfigurationError(`${context} must be an adapter object.`);
 	}
 	const source = value as object;
-	const snapshot = Object.create(Object.getPrototypeOf(source)) as object;
+	const prototype = Object.getPrototypeOf(source);
+	const snapshot = Object.create(null) as Record<PropertyKey, unknown>;
 	WEAKMAP_SET.call(adapterRegistrationSources, snapshot, source);
 	const properties: Array<string | symbol> = [];
 	for (const property of Object.getOwnPropertyNames(source)) properties[properties.length] = property;
@@ -438,6 +439,12 @@ function snapshotAdapterRegistrationObject(value: unknown, context: string): obj
 	for (const property of properties) {
 		const sourceDescriptor = Object.getOwnPropertyDescriptor(source, property);
 		if (!sourceDescriptor) continue;
+		// Assignment creates the writable, configurable copy that validation will bind.
+		// Delay installing the prototype so inherited setters cannot intercept the copy.
+		if (sourceDescriptor.enumerable && 'value' in sourceDescriptor) {
+			snapshot[property] = sourceDescriptor.value;
+			continue;
+		}
 		const descriptor = Object.create(null) as PropertyDescriptor;
 		descriptor.enumerable = sourceDescriptor.enumerable;
 		descriptor.configurable = true;
@@ -450,6 +457,7 @@ function snapshotAdapterRegistrationObject(value: unknown, context: string): obj
 		}
 		Object.defineProperty(snapshot, property, descriptor);
 	}
+	Object.setPrototypeOf(snapshot, prototype);
 	return snapshot;
 }
 
