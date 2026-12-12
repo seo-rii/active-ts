@@ -54,3 +54,24 @@ test('plain input snapshots use captured WeakMap methods', async () => {
 	try { assert.equal(await cache.get({ id: 1 }), 1); }
 	finally { WeakMap.prototype.get = get; WeakMap.prototype.set = set; }
 });
+
+test('default cache keys keep the original UTF-16 property order and serialized bytes', async () => {
+	const vectors = [
+		{
+			input: { '😀': 2, '\ue000': 3, '2': 'two', '10': 'ten', a: { z: -0, '': 5n }, A: [null, true, '한글'] },
+			hash: '98FAmCv-k1Ah4tF9CgHscM-_kFHmMEUyGK46mkdqkhI'
+		},
+		{
+			input: Object.fromEntries(Array.from({ length: 2048 }, (_, index) => [
+				'field' + String(2047 - index).padStart(4, '0'), index
+			])),
+			hash: 'cbpjEmj9gtfcqDJz2xNmybBed4I-txJ_DeWpwwxHUG0'
+		}
+	];
+	for (const { input, hash } of vectors) {
+		const cache = createFunctionCache({ prefix: 'stable-order', cache: false, factory: () => 1 });
+		await cache.get(input);
+		await cache.get(Object.fromEntries(Object.entries(input).reverse()));
+		assert.deepEqual(Object.keys(cache.snapshotMemory()), [`stable-order:${hash}`]);
+	}
+});
