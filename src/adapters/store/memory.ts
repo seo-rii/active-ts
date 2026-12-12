@@ -12,6 +12,7 @@ import type {
 	StoreWriteOptions
 } from '../../core/types.js';
 import {
+	MAX_SAFE_CURSOR_LENGTH,
 	assertSafeEntityId,
 	assertSafeLimit,
 	assertSafeSchemaIdentifier,
@@ -234,7 +235,10 @@ export class MemoryStoreAdapter implements StoreAdapter {
 			more = list.length > limit;
 			list = copyRows(list, 0, limit);
 			const last = list.length ? list[list.length - 1] : undefined;
-			if (more && last) cursor = encodeCursor({ v: 1, kind: 'keyset', sort, values: cursorValues(last, sort) });
+			if (more && last) {
+				const encoded = encodeCursor({ v: 1, kind: 'keyset', sort, values: cursorValues(last, sort) });
+				if (encoded.length <= MAX_SAFE_CURSOR_LENGTH) cursor = encoded;
+			}
 		}
 		if (plan.select?.length) {
 			const selected: any[] = [];

@@ -551,3 +551,68 @@ test('Datastore in-process cursors keep one read time across pages and survive a
 	const rest = await datastore.query(meta, { ...plan, cursor: first.cursor });
 	assert.deepEqual([...first.list, ...rest.list], unpaged);
 });
+
+test('Memory and SDK-backed Datastore keep the page when the encoded cursor exceeds 4096 characters', async () => {
+	const memoryPage = async (rank: string) => {
+		const memory = await memoryWith(meta, [rank, 'z'].map((value, index) => ({
+			kind: meta.name, data: { id: index + 1, group: 'a', rank: value }
+		})));
+		return memory.query(meta, candidate({ limit: 1 }));
+	};
+	const sdkPage = async (endCursor: string) => {
+		const { client } = fakeDatastore([{ kind: meta.name, data: { id: 1, label: 'row-1' } }]);
+		const read = client.runQuery;
+		client.runQuery = async (query) => [
+			(await read(query))[0], { moreResults: 'NOT_FINISHED', endCursor }
+		];
+		const datastore = await createDatastoreStoreAdapter({ client });
+		return datastore.query(meta, nativePlan({ limit: 1 }));
+	};
+	for (const page of [memoryPage, sdkPage]) {
+		const sample = await page('a');
+		assert.ok(sample.cursor);
+		// Exactly 3072 bytes of JSON fill a 4096-character base64url envelope.
+		const fits = 3072 - Buffer.from(sample.cursor, 'base64url').length + 1;
+		const exact = await page('a'.repeat(fits));
+		assert.equal(exact.cursor?.length, 4096);
+		for (const value of ['a'.repeat(fits + 1), 'a'.repeat(4096), 'é'.repeat(1800).padStart(1801, 'a')]) {
+			const oversized = await page(value);
+			assert.deepEqual(oversized.list.map(row => row.id), [1]);
+			assert.equal(oversized.count, 1);
+			assert.equal(oversized.more, true);
+			assert.equal(oversized.cursor, undefined);
+		}
+	}
+	// A malformed SDK response is still rejected before wrapping.
+	await assert.rejects(sdkPage('a'.repeat(4097)), /endCursor is too long/);
+});
+
+test('portable pages match a complete physical key traversal when every backend read changes tie order', async () => {
+	const parent = 'portable_cursor_parent';
+	const child = modelMeta('portable_cursor_child', {
+		datastore: { ancestor: ({ data }) => data ? datastoreKey(parent, (data as { parentId: number }).parentId) : undefined }
+	});
+	for (const plan of [candidate(), scan()]) {
+		const stored: Stored[] = Array.from({ length: 24 }, (_, i) => {
+			const parentId = Math.floor(i / 4) + 1;
+			return { kind: child.name, parent: [parent, parentId],
+				data: { id: i % 4 + 1, parentId, rank: i % 2, group: 'a' } };
+		});
+		const { client } = fakeDatastore(stored);
+		const store = await createDatastoreStoreAdapter({ client, allowQueryScanFallback: true });
+		const all = (await store.query(child, plan)).list;
+		assert.equal(all.length, stored.length);
+		const read = client.runQuery;
+		client.runQuery = async (query) => {
+			stored.push(stored.shift()!);
+			return read(query);
+		};
+		for (const size of [1, 3, 5, 8, 25]) {
+			const { rows } = await collectPages(store, child, plan, size, stored.length);
+			assert.deepEqual(rows, all);
+			assert.equal(new Set(rows.map((row: any) => `${row.parentId}:${row.id}`)).size, stored.length);
+		}
+		stored.length = 0;
+		assert.deepEqual((await collectPages(store, child, plan, 1, 0)).rows, []);
+	}
+});
