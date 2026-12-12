@@ -162,9 +162,22 @@ export async function createAlgoliaSearchAdapter(options: AlgoliaOptions = {}): 
 			if ((searchOptions.limit !== undefined || searchOptions.cursor !== undefined) && (page === undefined || nbPages === undefined)) {
 				throw new ActiveTsValidationError('Algolia search response page and nbPages are required for paginated searches.');
 			}
+			if (page !== undefined && page !== (requestedPage ?? 0)) {
+				throw new ActiveTsValidationError('Algolia search response page does not match the requested page.');
+			}
+			const pageSize = algoliaOptionalNonNegativeInteger(ownResponseValue(res, 'hitsPerPage'), 'Algolia search response hitsPerPage');
+			if (pageSize !== undefined && searchOptions.limit !== undefined && pageSize !== searchOptions.limit) {
+				throw new ActiveTsValidationError('Algolia search response hitsPerPage does not match the requested limit.');
+			}
 			const total = algoliaExactTotal(res);
 			const more = page !== undefined && nbPages !== undefined ? page + 1 < nbPages : false;
-			const list = algoliaSearchList(algoliaHits(res), model);
+			const hits = algoliaHits(res);
+			const limit = searchOptions.limit ?? pageSize;
+			if ((limit !== undefined && hits.length > limit) ||
+				(hits.length && page !== undefined && nbPages !== undefined && page >= nbPages)) {
+				throw new ActiveTsValidationError('Algolia hits disagree with the page size or page count.');
+			}
+			const list = algoliaSearchList(hits, model);
 			if (total !== undefined && total < list.length) {
 				throw new ActiveTsValidationError('Algolia search response nbHits cannot be smaller than hits length.');
 			}
@@ -266,8 +279,12 @@ function algoliaProjectionFields(model: ResolvedModelMeta) {
 
 function algoliaSearchList(hits: any[], model: ResolvedModelMeta) {
 	const list: any[] = [];
+	const ids = new Set<string>();
 	for (let index = 0; index < hits.length; index++) {
 		list[index] = stripAlgoliaHit(hits[index], model);
+		const id = ownOptionValue(hits[index], 'objectID');
+		if (SET_HAS.call(ids, id)) throw new ActiveTsValidationError('Algolia returned a duplicate objectID.');
+		SET_ADD.call(ids, id);
 	}
 	return list;
 }

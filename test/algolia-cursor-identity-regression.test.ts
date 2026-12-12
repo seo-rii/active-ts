@@ -8,6 +8,28 @@ defineModel('algolia_cursor_row').id('id').search('algolia', ['title']).attach(R
 const context = createActiveTs({ stores: { default: new MemoryStoreAdapter() } });
 const meta = context.meta(Row);
 
+test('Algolia rejects stale pages, oversized responses and duplicate document identities', async () => {
+	const hit = { objectID: `${meta.name}:number:1`, id: 1, title: 'one' };
+	let response = { hits: [hit], page: 0, nbPages: 3, hitsPerPage: 1 };
+	const adapter = await createAlgoliaSearchAdapter({ client: {
+		async searchSingleIndex() { return response; },
+		async saveObject() {},
+		async deleteObject() {}
+	} });
+	const first = await adapter.search(meta, 'one', { limit: 1 });
+	assert.ok(first.cursor);
+	await assert.rejects(adapter.search(meta, 'one', { limit: 1, cursor: first.cursor }), /requested page/);
+	response = { ...response, hits: [hit, hit] };
+	await assert.rejects(adapter.search(meta, 'one', { limit: 1 }), /page size/);
+	await assert.rejects(adapter.search(meta, 'one', { limit: 2 }), /requested limit/);
+	response = { ...response, hitsPerPage: 2 };
+	await assert.rejects(adapter.search(meta, 'one', { limit: 2 }), /duplicate objectID/);
+	response = { ...response, page: 1, nbPages: 1, hitsPerPage: 1, hits: [] };
+	const last = await adapter.search(meta, 'one', { limit: 1, cursor: first.cursor });
+	assert.equal(last.more, false);
+	assert.equal(last.cursor, undefined);
+});
+
 test('Algolia cursor follows the same search and rejects changed query identity before transport', async () => {
 	const requests: any[] = [];
 	const client = {
