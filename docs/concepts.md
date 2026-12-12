@@ -110,7 +110,11 @@ ordering. Sorting a parent or child path that overlaps a codec is rejected.
 Select and aggregate fallback operations decode the complete codec field before
 reading a selected child path.
 Codecs cannot overlap the reserved numeric `version` field: optimistic locking
-compares its unencoded stored value.
+compares its unencoded stored value. Use a non-negative safe integer for the
+initial version and a separate id field. Read hooks, constructors and validators
+must preserve the stored version. A save also checks the incremented row against
+the validator before writing it. Validators on versioned records must leave an
+already normalized row unchanged.
 
 ## Context
 

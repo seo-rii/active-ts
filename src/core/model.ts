@@ -544,6 +544,10 @@ export abstract class Model<TData extends Record<string, any> = Record<string, a
 				);
 			}
 			data.version = nextVersion;
+			// The validator previously saw only the expected version, not the row being stored.
+			if (meta.validator && !isDeepStrictEqual(context.validateWrite(meta, data), data)) {
+				throw new ActiveTsValidationError(`Validation cannot change the versioned update for ${meta.name}.`);
+			}
 		}
 		assertReplaceableDataTarget(this.data, data, `${meta.name} model data`, true);
 		assertDatastoreWriteMatchesScopedAncestor(
@@ -1031,6 +1035,14 @@ async function prepareModelCreate<TModel extends Model>(
 		throw new ActiveTsValidationError(`Cannot create ${meta.name} without id field "${meta.idField}".`);
 	}
 	assertSafeEntityId(id, `${meta.name}.${meta.idField}`);
+	if (typeof clean.version === 'number') {
+		if (meta.idField === 'version') {
+			throw new ActiveTsConfigurationError('A numeric version cannot also be the model id.');
+		}
+		if (!Number.isSafeInteger(clean.version) || clean.version < 0) {
+			throw new ActiveTsValidationError(`Initial version for ${meta.name} must be a non-negative safe integer.`);
+		}
+	}
 	const committedData = cloneSafeDataObject(clean, `${meta.name} committed create data`);
 	const item = new model(cloneSafeDataObject(clean, `${meta.name} create constructor input`), context, { persisted: true, [MODEL_PERSISTED_TOKEN]: true }) as TModel;
 	const encodedData = context.encodeWrite(meta, clean);
