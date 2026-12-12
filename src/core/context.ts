@@ -1911,13 +1911,7 @@ export class ActiveContext {
 						meta.idField,
 						`Store adapter "${store.kind}" getMany`
 					);
-					const afterRead = await this.runHooks('afterRead', {
-						model: meta,
-						ids: cloneArray(chunk),
-						result: loaded,
-						operation: 'read'
-					});
-					loaded = sanitizeReadResult(afterRead.result, chunk, meta.idField, 'afterRead');
+					loaded = await this.#applyAfterRead(meta, chunk, loaded);
 					for (let index = 0; index < loaded.length; index++) {
 						const item = this.instantiate(model, loaded[index]);
 						if (item) {
@@ -1930,6 +1924,24 @@ export class ActiveContext {
 				return result;
 			}
 		));
+	}
+
+	async #applyAfterRead(meta: ResolvedModelMeta, ids: EntityId[], rows: Array<Record<string, unknown> | null>) {
+		// A hook may edit the same objects in place. Capture the store's lock tokens first.
+		const versions: unknown[] = [];
+		for (let index = 0; index < rows.length; index++) versions[index] = valueFor(rows[index], 'version');
+		const after = await this.runHooks('afterRead', {
+			model: meta,
+			ids: cloneArray(ids),
+			result: rows,
+			operation: 'read'
+		});
+		const result = sanitizeReadResult(after.result, ids, meta.idField, 'afterRead');
+		for (let index = 0; index < result.length; index++) {
+			const row = result[index];
+			if (row) assertReadVersion(meta, versions[index], row, 'afterRead');
+		}
+		return result;
 	}
 
 	loadManyNow<TModel>(model: ModelConstructor<TModel>, ids: EntityId[]): Promise<Array<TModel | null>> {
@@ -2100,13 +2112,7 @@ export class ActiveContext {
 						meta.idField,
 						`Store adapter "${store.kind}" getMany`
 					);
-					const afterRead = await this.runHooks('afterRead', {
-						model: meta,
-						ids: cloneArray(missingIds),
-						result: loaded,
-						operation: 'read'
-					});
-					loaded = sanitizeReadResult(afterRead.result, missingIds, meta.idField, 'afterRead');
+					loaded = await this.#applyAfterRead(meta, missingIds, loaded);
 				}
 				const loadedById = new Map<string, any | null>();
 				for (let index = 0; index < missingIds.length; index++) {
@@ -2307,7 +2313,8 @@ export class ActiveContext {
 			}
 			captureConstructorData(cloneSafeDataObject(data, `${meta.name} constructor data`));
 		}
-		const originalData = meta.datastore?.ancestor ? cloneSafeDataObject(data, `${meta.name} constructor input`) : undefined;
+		const originalData = meta.datastore?.ancestor || typeof valueFor(data, 'version') === 'number'
+			? cloneSafeDataObject(data, `${meta.name} constructor input`) : undefined;
 		const item = new model(data, this, { persisted: true, [MODEL_PERSISTED_TOKEN]: true });
 		validateReadConstructorResult(meta, id, originalData, item);
 		return options.partial ? markPartialModel(item as object) as TModel : item;
@@ -2387,6 +2394,7 @@ export class ActiveContext {
 			validated = meta.validator(cloneSafeData(decoded));
 			const clean = cloneSafeDataObject(validated, `${meta.name} read data`);
 			assertReadValidatorPreservesId(meta, decoded, clean);
+			assertReadVersion(meta, valueFor(decoded, 'version'), clean, 'read validator');
 			assertReadTransformPreservesAncestor(meta, decoded, clean, 'read validator');
 			return clean;
 		} catch (error) {
@@ -5532,7 +5540,21 @@ function validateReadConstructorResult(
 ) {
 	const constructedData = modelDataValue(item, `${meta.name} constructor result`);
 	assertResultMatchesId(constructedData, id, meta.idField, `${meta.name} constructor result`);
-	if (before) assertReadTransformPreservesAncestor(meta, before, constructedData, 'constructor');
+	if (before) {
+		assertReadVersion(meta, valueFor(before, 'version'), constructedData, 'constructor');
+		assertReadTransformPreservesAncestor(meta, before, constructedData, 'constructor');
+	}
+}
+
+function assertReadVersion(
+	meta: ResolvedModelMeta,
+	expected: unknown,
+	row: Record<string, unknown>,
+	operation: string
+) {
+	if (typeof expected === 'number' && valueFor(row, 'version') !== expected) {
+		throw new ActiveTsValidationError(`${meta.name} ${operation} cannot change the stored version.`);
+	}
 }
 
 function assertReadTransformPreservesAncestor(

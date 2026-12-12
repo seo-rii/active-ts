@@ -2195,7 +2195,7 @@ export async function preloadIncludes(
 						context,
 						targetMeta,
 						valueFor(snapshot.data, targetMeta.idField) as EntityId,
-						targetMeta.datastore?.ancestor ? snapshot.data : undefined,
+						snapshot.data,
 						isolated
 					);
 					if (snapshot.partial) markPartialModel(isolated as object);
