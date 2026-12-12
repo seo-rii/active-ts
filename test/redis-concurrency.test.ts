@@ -85,3 +85,108 @@ test('Redis script batches validate every physical version key before the first 
 		assert.equal(fixture.state().calls, 0);
 	}
 });
+
+test('Redis mGet keeps eager decoding by default and bounds opt-in decoding in input order', async () => {
+	for (const limit of [undefined, 1, 3]) {
+		const { client } = clientFixture();
+		const keys = Array.from({ length: 30 }, (_, index) => 'key-' + index);
+		const payloads = keys.map((_, index) => index === 4 ? null : String(index));
+		let reads = 0, active = 0, peak = 0;
+		const options = {
+			client: { ...client, mGet: async () => { reads++; return payloads; } },
+			maxConcurrency: 1, maxDecodeConcurrency: limit,
+			codec: {
+				name: 'async-numbers', encode: String,
+				async decode(value: string | Buffer) {
+					peak = Math.max(peak, ++active);
+					await new Promise<void>(resolve => setImmediate(resolve));
+					if (Number(value) % 2 === 0) await new Promise<void>(resolve => setImmediate(resolve));
+					active--;
+					return Number(value);
+				}
+			}
+		};
+		const adapter = await createRedisValkeyCacheAdapter(options);
+		options.maxDecodeConcurrency = 12;
+		assert.deepEqual(await adapter.getMany(keys), payloads.map(value => value === null ? undefined : Number(value)));
+		assert.deepEqual({ reads, active, peak }, { reads: 1, active: 0, peak: limit ?? 29 });
+	}
+});
+
+test('Redis bounded decoding stops queued work and settles peers before reporting the first rejection', async () => {
+	const { client } = clientFixture();
+	const started: string[] = [];
+	let peerFinished = false;
+	const adapter = await createRedisValkeyCacheAdapter({
+		client: { ...client, mGet: async () => ['a', 'b', 'c', 'd'] },
+		maxDecodeConcurrency: 2,
+		codec: {
+			name: 'failure', encode: String,
+			async decode(value) {
+				started.push(String(value));
+				if (value === 'a') throw undefined;
+				await new Promise<void>(resolve => setImmediate(resolve));
+				peerFinished = true;
+				throw new Error('late peer');
+			}
+		}
+	});
+	let rejected = false;
+	try { await adapter.getMany(['a', 'b', 'c', 'd']); }
+	catch (error) { rejected = true; assert.equal(error, undefined); }
+	assert.equal(rejected, true);
+	assert.equal(peerFinished, true);
+	assert.deepEqual(started, ['a', 'b']);
+});
+
+test('Redis bounded decoding snapshots queued buffers before the first codec call', async () => {
+	const { client } = clientFixture();
+	const queued = Buffer.from('before');
+	const adapter = await createRedisValkeyCacheAdapter({
+		client: { ...client, mGet: async () => ['first', queued] },
+		maxDecodeConcurrency: 1,
+		codec: {
+			name: 'mutating', encode: String,
+			decode(value) {
+				if (value === 'first') queued.fill(0);
+				const result = String(value);
+				if (Buffer.isBuffer(value)) value.fill(1);
+				return result;
+			}
+		}
+	});
+	assert.deepEqual(await adapter.getMany(['first', 'second']), ['first', 'before']);
+	assert.deepEqual(queued, Buffer.alloc(6));
+});
+
+test('Redis versioned reads respect both script and decode limits', async () => {
+	for (const [maxConcurrency, maxDecodeConcurrency] of [[1, 3], [4, 2]]) {
+		const fixture = clientFixture();
+		const cache = await createRedisValkeyCacheAdapter({ client: fixture.client, maxConcurrency, maxDecodeConcurrency });
+		const keys = ['one', 'two', 'three', 'four'];
+		keys.forEach((key, index) => fixture.values.set(cache.codecKey!(key), index));
+		assert.deepEqual((await cache.getManyVersioned!(keys)).map(entry => entry.value), [0, 1, 2, 3]);
+		assert.equal(fixture.state().peak, Math.min(maxConcurrency, maxDecodeConcurrency));
+	}
+});
+
+test('Redis maxDecodeConcurrency validates data properties before creating a client', async () => {
+	for (const value of [0, -1, 1.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1, '2', null]) {
+		await assert.rejects(createRedisValkeyCacheAdapter({ maxDecodeConcurrency: value as number }), /maxDecodeConcurrency must be a positive safe integer/);
+	}
+	let read = false;
+	await assert.rejects(createRedisValkeyCacheAdapter({ get maxDecodeConcurrency() { read = true; return 1; } }), /data property/);
+	assert.equal(read, false);
+});
+
+test('Redis bounded mGet preflights payload sizes before starting any decoders', async () => {
+	const { client } = clientFixture();
+	let calls = 0;
+	const cache = await createRedisValkeyCacheAdapter({
+		client: { ...client, mGet: async () => ['ok', Buffer.from('abc')] },
+		maxDecodeConcurrency: 1, maxPayloadBytes: 2,
+		codec: { name: 'bytes', encode: String, decode(value) { calls++; return String(value); } }
+	});
+	await assert.rejects(cache.getMany(['a', 'b']), /exceeds maxPayloadBytes/);
+	assert.equal(calls, 0);
+});

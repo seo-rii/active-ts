@@ -1286,6 +1286,19 @@ rejecting; successful peer writes are not rolled back. Payload encoding still
 finishes before any write script is dispatched, so codec/size failures cannot
 partially write a prepared batch. This option bounds concurrency, not total RPCs.
 
+For a costly asynchronous codec, set `maxDecodeConcurrency` to a positive
+safe integer. For example, `maxDecodeConcurrency: 2` permits two simultaneous
+decodes per read batch. Ordinary reads still use one `mGet` and retain its
+whole reply. The adapter checks payload sizes and snapshots Buffers before
+starting bounded decodes. Results retain input order. On the first observed
+failure, the adapter stops dispatching queued work and waits for started
+decodes before reporting that failure. A versioned read keeps each script and
+its decode together, so the smaller of the two concurrency limits applies.
+
+Omitting `maxDecodeConcurrency` keeps eager decoding with `Promise.all` after
+`mGet`. Versioned reads then use only `maxConcurrency`. Neither limit applies
+across independent batches.
+
 Cache codecs can wrap any cache adapter, or be passed directly to Redis/Valkey
 for encryption-style extensions:
 
@@ -1303,6 +1316,43 @@ const redisWithCodec = await createRedisValkeyCacheAdapter({
 	url: process.env.REDIS_URL,
 	codec: createAesGcmCacheCodec({ key: cacheKey })
 });
+```
+
+### Preserving signed zero
+
+The default JSON codec writes both `-0` and `+0` as `0`, including numbers
+inside arrays and objects. Memory entries preserve the sign. A function cache
+can therefore return `-0` on its first computation and `+0` on a Redis hit,
+even though its default input keys distinguish the two numbers.
+
+For a cache that holds only finite numbers, a custom codec can emit the JSON
+number literal `-0` explicitly. Give it a dedicated prefix so existing entries
+and writers using other formats stay separate.
+
+```ts doc-test=typecheck
+import type { CacheCodec } from 'active-ts';
+import { createRedisValkeyCacheAdapter } from 'active-ts/adapters/cache/redis-valkey';
+
+function finiteNumber(value: unknown): number {
+	if (typeof value !== 'number' || !Number.isFinite(value)) throw new TypeError('Expected a finite number');
+	return value;
+}
+
+const numbers: CacheCodec<string | Buffer> = {
+	name: 'signed-number-v1',
+	encode: value => Object.is(value, -0) ? '-0' : String(finiteNumber(value)),
+	decode: payload => finiteNumber(JSON.parse(String(payload)))
+};
+
+const cache = await createRedisValkeyCacheAdapter({
+	url: process.env.REDIS_URL,
+	prefix: 'measurements:v1',
+	codec: numbers
+});
+await cache.setMany([['offset', -0]]);
+const [offset] = await cache.getMany(['offset']);
+console.log(Object.is(offset, -0)); // true
+await cache.close?.();
 ```
 
 ## Search Adapters

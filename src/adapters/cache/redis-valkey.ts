@@ -23,8 +23,10 @@ export type RedisValkeyOptions = {
 	maxPayloadBytes?: number;
 	/** Maximum simultaneous per-key Redis script calls (default: 16). */
 	maxConcurrency?: number;
+	/** Optional maximum simultaneous decodes per read batch. */
+	maxDecodeConcurrency?: number;
 };
-const REDIS_VALKEY_OPTION_KEYS = ['client', 'url', 'prefix', 'codec', 'maxPayloadBytes', 'maxConcurrency'] as const;
+const REDIS_VALKEY_OPTION_KEYS = ['client', 'url', 'prefix', 'codec', 'maxPayloadBytes', 'maxConcurrency', 'maxDecodeConcurrency'] as const;
 const UTF8_BYTE_LENGTH = Buffer.byteLength;
 const TYPED_ARRAY_BYTE_LENGTH = Object.getOwnPropertyDescriptor(
 	Object.getPrototypeOf(Uint8Array.prototype), 'byteLength'
@@ -137,6 +139,7 @@ export async function createRedisValkeyCacheAdapter(options: RedisValkeyOptions 
 	const client = normalizeRedisValkeyClient(rawClient);
 	const codec = options.codec;
 	const maxConcurrency = options.maxConcurrency ?? 16;
+	const { maxDecodeConcurrency } = options;
 	const prefix = normalizePrefix(options.prefix);
 	const key = (raw: string) => redisValkeyPhysicalKey(prefix, assertSafeCacheKey(raw, 'redis-valkey cache key'));
 	// Build both keys when planning the batch, before any script can run.
@@ -156,13 +159,18 @@ export async function createRedisValkeyCacheAdapter(options: RedisValkeyOptions 
 		assertRedisPayloadSize(encoded, options.maxPayloadBytes);
 		return cloneRedisValkeyEncodedPayload(encoded);
 	};
-	const decode = async (entryKey: string, value: string | Buffer | null) => {
-		if (value === null) return undefined;
+	const snapshotPayload = (value: string | Buffer | null) => {
+		if (value === null) return null;
 		assertRedisPayloadSize(value, options.maxPayloadBytes);
+		// Eager JSON parsing consumes its buffer synchronously.
+		return codec || maxDecodeConcurrency !== undefined ? cloneRedisValkeyEncodedPayload(value) : value;
+	};
+	const decodeSnapshot = async (entryKey: string, value: string | Buffer | null) => {
+		if (value === null) return undefined;
 		const physicalKey = key(entryKey);
 		const decoded = !codec
 			? unpack(value)
-			: await codec.decode(cloneRedisValkeyEncodedPayload(value), {
+			: await codec.decode(value, {
 					key: physicalKey,
 					adapter: 'redis-valkey',
 					operation: 'get'
@@ -170,6 +178,10 @@ export async function createRedisValkeyCacheAdapter(options: RedisValkeyOptions 
 		assertCacheableValue(decoded);
 		return structuredClone(decoded);
 	};
+	// Keep eager capture inside the async boundary so invalid payloads reject
+	// alongside the other in-flight decodes in the default Promise.all path.
+	const decode = async (entryKey: string, value: string | Buffer | null) =>
+		decodeSnapshot(entryKey, snapshotPayload(value));
 	const invalidateVersionedKeys = async (keys: string[]) => {
 		const tasks: Array<() => Promise<void>> = [];
 		for (let index = 0; index < keys.length; index++) {
@@ -199,6 +211,16 @@ export async function createRedisValkeyCacheAdapter(options: RedisValkeyOptions 
 				physicalKeys[index] = key(keys[index]);
 			}
 			const raw = assertRedisGetManyResult(await client.mGet(physicalKeys), keys.length);
+			if (maxDecodeConcurrency !== undefined) {
+				// A codec can yield or mutate client-owned buffers. Capture the
+				// whole reply before giving the first decoder control.
+				const tasks: Array<() => Promise<any | undefined>> = [];
+				for (let index = 0; index < raw.length; index++) {
+					const payload = snapshotPayload(raw[index]);
+					tasks[index] = () => decodeSnapshot(keys[index], payload);
+				}
+				return await runRedisTasks(tasks, maxDecodeConcurrency);
+			}
 			const decodeTasks: Array<Promise<any | undefined>> = [];
 			for (let index = 0; index < raw.length; index++) {
 				decodeTasks[index] = decode(keys[index], raw[index]);
@@ -280,7 +302,8 @@ export async function createRedisValkeyCacheAdapter(options: RedisValkeyOptions 
 					};
 				};
 			}
-			return await runRedisTasks(tasks, maxConcurrency);
+			// Each worker owns a script and its decode until both settle.
+			return await runRedisTasks(tasks, Math.min(maxConcurrency, maxDecodeConcurrency ?? maxConcurrency));
 		};
 		adapter.setManyVersioned = async (entries, writeOptions = {}) => {
 			entries = normalizeCacheVersionedEntries(entries, 'redis-valkey versioned cache entries');
@@ -336,7 +359,7 @@ async function runRedisTasks<T>(tasks: Array<() => Promise<T>>, concurrency: num
 			}
 		})();
 	}
-	// A rejection stops queued work, but already-dispatched Redis operations
+	// A rejection stops queued work, but already-dispatched Redis calls or decodes
 	// must settle before callers can observe batch completion.
 	await Promise.all(workers);
 	if (failed) throw firstError;
@@ -506,6 +529,12 @@ function validateRedisValkeyOptions(options: RedisValkeyOptions) {
 	const codec = ownFactoryOptionValue(record, 'codec', 'redis-valkey cache option');
 	const maxPayloadBytes = ownFactoryOptionValue(record, 'maxPayloadBytes', 'redis-valkey cache option');
 	const maxConcurrency = ownFactoryOptionValue(record, 'maxConcurrency', 'redis-valkey cache option');
+	const maxDecodeConcurrency = ownFactoryOptionValue(record, 'maxDecodeConcurrency', 'redis-valkey cache option');
+	if (maxDecodeConcurrency !== undefined && (
+		typeof maxDecodeConcurrency !== 'number' || !Number.isSafeInteger(maxDecodeConcurrency) || maxDecodeConcurrency < 1
+	)) {
+		throw new ActiveTsValidationError('redis-valkey cache maxDecodeConcurrency must be a positive safe integer.');
+	}
 	if (maxConcurrency !== undefined && (typeof maxConcurrency !== 'number' || !Number.isSafeInteger(maxConcurrency) || maxConcurrency < 1)) {
 		throw new ActiveTsValidationError('redis-valkey cache maxConcurrency must be a positive safe integer.');
 	}
@@ -527,7 +556,10 @@ function validateRedisValkeyOptions(options: RedisValkeyOptions) {
 	if (codec !== undefined) {
 		normalizeRedisValkeyCodec(codec);
 	}
-	return { client, url, prefix, codec: codec === undefined ? undefined : normalizeRedisValkeyCodec(codec), maxPayloadBytes, maxConcurrency } as RedisValkeyOptions;
+	return {
+		client, url, prefix, codec: codec === undefined ? undefined : normalizeRedisValkeyCodec(codec),
+		maxPayloadBytes, maxConcurrency, maxDecodeConcurrency
+	} as RedisValkeyOptions;
 }
 
 function assertRedisPayloadSize(value: string | Buffer, maxPayloadBytes: number | undefined) {

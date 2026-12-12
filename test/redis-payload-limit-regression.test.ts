@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createRedisValkeyCacheAdapter } from '../src/adapters/cache/redis-valkey.js';
-import type { CacheCodec } from '../src/index.js';
+import { createFunctionCache, type CacheCodec } from '../src/index.js';
 
 function redisFixture(versioned = false) {
 	const values = new Map<string, string | Buffer>();
@@ -158,4 +158,34 @@ test('payload budget is optional, snapshotted, and validated without invoking ac
 	});
 	await assert.rejects(createRedisValkeyCacheAdapter(accessorOptions), /data property/);
 	assert.equal(getterCalls, 0);
+});
+
+test('Redis JSON keeps its wire format and a numeric codec preserves signed zero on cache hits', async () => {
+	function finiteNumber(value: unknown): number {
+		if (typeof value !== 'number' || !Number.isFinite(value)) throw new TypeError('Expected a finite number');
+		return value;
+	}
+	const numbers: CacheCodec<string | Buffer> = {
+		name: 'signed-number-v1',
+		encode: value => Object.is(value, -0) ? '-0' : String(finiteNumber(value)),
+		decode: payload => finiteNumber(JSON.parse(String(payload)))
+	};
+	for (const codec of [undefined, numbers]) {
+		const { client, values } = redisFixture(true);
+		const cache = await createRedisValkeyCacheAdapter({ client, codec });
+		const expected = codec ? -0 : 0;
+		await cache.setMany([['negative', -0], ['positive', +0]]);
+		assert.equal(values.get(cache.codecKey!('negative')), codec ? '-0' : '0');
+		assert.equal(values.get(cache.codecKey!('positive')), '0');
+		assert.deepEqual(await cache.getMany(['negative', 'positive']), [expected, 0]);
+		const [entry] = await cache.getManyVersioned!(['negative']);
+		assert.equal(entry.value, expected);
+		const lookup = createFunctionCache<number, number>({
+			prefix: codec?.name ?? 'json-number', cache, memory: false, factory: value => value
+		});
+		assert.equal(await lookup.get(-0), -0);
+		assert.equal(await lookup.get(-0), expected);
+		assert.equal(await lookup.get(+0), +0);
+		assert.equal(lookup.stats.cacheHits, 1);
+	}
 });
