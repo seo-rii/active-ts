@@ -1,3 +1,4 @@
+import { datastoreKeyIdentity } from './datastore-key.js';
 import { ActiveContext } from './context.js';
 import { ActiveTsValidationError } from './errors.js';
 import { QueryBuilder, relationPreloadSelectFields } from './query.js';
@@ -33,6 +34,7 @@ export class LazyRef<TModel = any> implements PromiseLike<TModel | TModel[] | nu
 	private promiseContext?: ActiveContext;
 	private plannedLoad: boolean;
 	private ownerGeneration: number;
+	private ownerKey?: ReturnType<typeof snapshotRelationOwnerLocalKey>;
 
 	constructor(
 		private readonly context: ActiveContext,
@@ -50,7 +52,7 @@ export class LazyRef<TModel = any> implements PromiseLike<TModel | TModel[] | nu
 
 	prime(value: TModel | TModel[] | null, options: { full?: boolean } = {}) {
 		const context = this.scopedContext('prime relations');
-		this.refreshOwnerGeneration();
+		this.refreshOwnerKey(context);
 		this.plannedLoad = true;
 		this.promise = Promise.resolve(value);
 		this.promiseContext = context;
@@ -69,7 +71,7 @@ export class LazyRef<TModel = any> implements PromiseLike<TModel | TModel[] | nu
 
 	load(options: LazyLoadOptions = {}) {
 		const context = this.scopedContext('load relations');
-		this.refreshOwnerGeneration();
+		this.refreshOwnerKey(context);
 		if (options.full) {
 			if (!this.fullPromise || this.fullPromiseContext !== context) {
 				this.warnIfUnplanned();
@@ -116,10 +118,23 @@ export class LazyRef<TModel = any> implements PromiseLike<TModel | TModel[] | nu
 	private fullPromise?: Promise<TModel | TModel[] | null>;
 	private fullPromiseContext?: ActiveContext;
 
-	private refreshOwnerGeneration() {
+	private refreshOwnerKey(context: ActiveContext) {
 		const generation = modelRelationGeneration(this.owner);
-		if (generation === this.ownerGeneration) return;
-		this.clear();
+		const previous = this.ownerKey;
+		const current = snapshotRelationOwnerLocalKey(
+			context, context.meta(this.owner.constructor), this.owner, this.relation,
+			`${this.relation.name} relation owner`
+		);
+		// A model can be edited without save(), including by an afterQuery hook
+		// that runs after eager loading. Neither cached projection survives a new join.
+		if (previous && (
+			this.ownerGeneration !== generation ||
+			previous.key !== current.key ||
+			previous.targetJoinKey !== current.targetJoinKey ||
+			(previous.datastoreAncestor && datastoreKeyIdentity(previous.datastoreAncestor)) !==
+				(current.datastoreAncestor && datastoreKeyIdentity(current.datastoreAncestor))
+		)) this.clear();
+		this.ownerKey = current;
 		this.ownerGeneration = generation;
 	}
 
@@ -241,25 +256,27 @@ export class LazyRef<TModel = any> implements PromiseLike<TModel | TModel[] | nu
 			);
 			if (select) query.select(...select);
 		}
-		if (!canMatchTargetAncestorFields) {
-			if (this.relation.kind === 'one') {
-				const list = (await query.limit(targetMeta.datastore?.ancestor ? 2 : 1).load()).list;
-				assertUnambiguousDatastoreRelationFallback(ownerMeta, targetMeta, this.relation, ownerJoinKeys, list);
-				return list[0] ?? null;
-			}
-			return await loadCompleteRelationQuery(query);
-		}
-		const list = (await loadCompleteRelationQuery(query)).filter((targetItem) => {
+		const limited = !canMatchTargetAncestorFields && this.relation.kind === 'one';
+		const rows = limited
+			? (await query.limit(targetMeta.datastore?.ancestor ? 2 : 1).load()).list
+			: await loadCompleteRelationQuery(query);
+		// A child afterQuery hook can change its foreign key. Match the final
+		// join key just as grouped includes do, even without ancestor fields.
+		const list: TModel[] = [];
+		for (let index = 0; index < rows.length; index++) {
+			const targetItem = rows[index];
 			const foreignValue = valueFor(targetItem.data, this.relation.foreignKey);
-			if (foreignValue === undefined || foreignValue === null) return false;
-			return relationTargetJoinKeys(
+			if (foreignValue === undefined || foreignValue === null) continue;
+			const keys = relationTargetJoinKeys(
 				targetMeta,
 				this.relation,
 				foreignValue,
 				targetItem.data,
 				`${targetMeta.name}.${this.relation.foreignKey}`
-			).targetJoinKey === ownerJoinKeys.targetJoinKey;
-		});
+			);
+			if (keys.targetJoinKey === ownerJoinKeys.targetJoinKey) list[list.length] = targetItem;
+		}
+		if (limited) assertUnambiguousDatastoreRelationFallback(ownerMeta, targetMeta, this.relation, ownerJoinKeys, list);
 		if (this.relation.kind === 'one') return list[0] ?? null;
 		return list;
 	}
