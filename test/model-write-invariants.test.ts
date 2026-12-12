@@ -48,3 +48,24 @@ test('a constructor cannot remove the stored version before super', async () => 
 	await store.seed('constructor_versions', [{ id: 1, n: 1, version: 4 }]);
 	await assert.rejects(() => RowModel.use(context).find(1).load(), /constructor.*version/);
 });
+
+test('create and bulk create both reject constructor edits before writing or emitting effects', async () => {
+	class RowModel extends Model<Row> {
+		constructor(data: Row, context?: any, options?: any) {
+			super(data, context, options);
+			this.data.n = -1;
+		}
+	}
+	let effects = 0;
+	defineModel<Row>('create_constructor').validate((input) => {
+		const data = input as Row;
+		if (data.n < 0) throw new Error('negative');
+		return data;
+	}).hooks({ afterCreate() { effects++; } }).attach(RowModel);
+	const store = new MemoryStoreAdapter();
+	const Bound = RowModel.use(createActiveTs({ stores: { default: store } }));
+	await assert.rejects(() => Bound.create({ id: 1, n: 2 }), /before the store write/);
+	await assert.rejects(() => Bound.createMany([{ id: 2, n: 2 }]), /before the store write/);
+	assert.deepEqual(store.dump('create_constructor'), []);
+	assert.equal(effects, 0);
+});

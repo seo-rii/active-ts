@@ -767,7 +767,7 @@ export abstract class Model<TData extends Record<string, any> = Record<string, a
 						SET_ADD.call(identities, identity);
 					}
 					for (let index = 0; index < prepared.length; index++) {
-						await writePreparedModelCreate(prepared[index], true);
+						await writePreparedModelCreate(prepared[index]);
 					}
 					const items: TModel[] = [];
 					for (let index = 0; index < prepared.length; index++) {
@@ -840,7 +840,7 @@ export abstract class Model<TData extends Record<string, any> = Record<string, a
 					for (let index = 0; index < prepared.length; index++) {
 						const entry = prepared[index];
 						if (entry.operation === 'create') {
-							await writePreparedModelCreate(entry.create, true);
+							await writePreparedModelCreate(entry.create);
 						} else {
 							await (entry.item as Model).writePreparedSave(entry.update);
 						}
@@ -1032,7 +1032,7 @@ async function prepareModelCreate<TModel extends Model>(
 	}
 	assertSafeEntityId(id, `${meta.name}.${meta.idField}`);
 	const committedData = cloneSafeDataObject(clean, `${meta.name} committed create data`);
-	const item = new model(clean, context, { persisted: true, [MODEL_PERSISTED_TOKEN]: true }) as TModel;
+	const item = new model(cloneSafeDataObject(clean, `${meta.name} create constructor input`), context, { persisted: true, [MODEL_PERSISTED_TOKEN]: true }) as TModel;
 	const encodedData = context.encodeWrite(meta, clean);
 	const writeOptions = datastoreWriteOptions(meta, id, clean);
 	const prepared = {
@@ -1068,16 +1068,13 @@ function preparedCreateIdentity(prepared: PreparedModelCreate<Model>) {
 }
 
 async function writePreparedModelCreate<TModel extends Model>(
-	prepared: PreparedModelCreate<TModel>,
-	assertPreparedTarget = false
+	prepared: PreparedModelCreate<TModel>
 ) {
-	if (assertPreparedTarget) {
-		const currentData = cloneSafeDataObject(prepared.item.data, `${prepared.meta.name} prepared create data`);
-		if (!isDeepStrictEqual(currentData, prepared.committedData)) {
-			throw new ActiveTsValidationError(
-				`Prepared create target cannot change committed ${prepared.meta.name} data before the store write.`
-			);
-		}
+	const currentData = cloneSafeDataObject(prepared.item.data, `${prepared.meta.name} prepared create data`);
+	if (!isDeepStrictEqual(currentData, prepared.committedData)) {
+		throw new ActiveTsValidationError(
+			`Prepared create target cannot change committed ${prepared.meta.name} data before the store write.`
+		);
 	}
 	await writeWithConflictInvalidation(
 		prepared.context, prepared.model, prepared.id,
