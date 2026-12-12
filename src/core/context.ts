@@ -1008,6 +1008,16 @@ function normalizeHookPayloadInput(payload: unknown, context: ActiveContext): Ac
 	return normalized;
 }
 
+// Only createViewContext uses this exact configuration. Keep the optional
+// registries and plugins absent, even if the host extends Object.prototype.
+const VIEW_CONTEXT_CONFIG = Object.freeze({
+	__proto__: null,
+	defaultStore: 'default',
+	defaultCache: 'default',
+	defaultSearch: 'default',
+	stores: Object.freeze(Object.create(null) as ActiveTsConfig['stores'])
+});
+
 export class ActiveContext {
 	private readonly loaders = new WeakMap<ModelConstructor, BatchLoader<any>>();
 	private readonly metaCache = new WeakMap<ModelConstructor, { version: number; meta: ResolvedModelMeta }>();
@@ -1026,6 +1036,13 @@ export class ActiveContext {
 		const contextOptions = normalizeActiveContextOptions(options);
 		assertActiveTsConfig(config);
 		setTransactionModelTracker(this, (item) => this.#trackTransactionModelInstance(item));
+		if (config === VIEW_CONTEXT_CONFIG) {
+			// No adapter to register. Store operations go through the usual
+			// missing-adapter error. All mutable context state is per instance.
+			this.config = VIEW_CONTEXT_CONFIG;
+			this.maxBatchSize = normalizeMaxBatchSize(undefined);
+			return;
+		}
 		const configRecord = config as ActiveTsConfig & Record<string, unknown>;
 		const stores = normalizeStoreAdapterRegistry(
 			ownValue(configRecord, 'stores') as ActiveTsConfig['stores']
@@ -5716,6 +5733,14 @@ let defaultContext: ActiveContext | undefined;
 
 export function createActiveTs(config: ActiveTsConfig) {
 	return new ActiveContext(config);
+}
+
+/**
+ * Create a fresh context for policies and views on rows supplied by the caller.
+ * This context has no adapters. Check the model policy before exposing a view.
+ */
+export function createViewContext() {
+	return new ActiveContext(VIEW_CONTEXT_CONFIG);
 }
 
 export async function createActiveTsAsync(config: ActiveTsConfig) {

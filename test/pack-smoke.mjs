@@ -62,6 +62,7 @@ const PUBLIC_ROOT_RUNTIME_EXPORTS = [
 	'createSoftDeletePlugin',
 	'createStoreExecutionBudgetAdapter',
 	'createStoreMiddlewareAdapter',
+	'createViewContext',
 	'cursorValues',
 	'datastoreAncestorOptions',
 	'datastoreInt64Id',
@@ -273,6 +274,7 @@ import {
 	createSearchMiddlewareAdapter,
 	createSoftDeletePlugin,
 	createStoreMiddlewareAdapter,
+	createViewContext,
 	datastoreAncestorOptions,
 	datastoreInt64Id,
 	datastoreInt64IdValue,
@@ -473,6 +475,8 @@ defineModel<PackedCommentData>({ name: 'packed_comment', store: 'datastore', sea
 const store = new MemoryStoreAdapter();
 const context = createActiveTs({ stores: { default: store } });
 const User = PackedUser.use(context) as typeof PackedUser;
+const viewContext: ActiveContext = createViewContext();
+const localUser: PackedUser = new PackedUser({ id: 1, name: 'local' }, viewContext);
 await User.create({ id: 1, name: 'typed' });
 const packedCreatedMany: PackedUser[] = await User.createMany([{ id: 2, name: 'bulk-created' }]);
 const packedUpsertedMany: Array<ModelUpsertResult<PackedUser>> = await User.upsertMany([
@@ -1078,6 +1082,8 @@ defineModel({ name: 'packed_comment', store: 'datastore' })
 const store = new MemoryStoreAdapter();
 const context = createActiveTs({ stores: { default: store } });
 const User = PackedUser.use(context);
+const localUser = new PackedUser({ id: 1, name: 'local' }, activeTs.createViewContext());
+assert.equal(localUser.id, 1);
 await User.create({ id: 1, name: 'installed' });
 const installedCreatedMany = await User.createMany([{ id: 2, name: 'bulk-created' }]);
 const installedUpsertedMany = await User.upsertMany([
