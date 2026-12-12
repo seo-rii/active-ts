@@ -555,6 +555,13 @@ encoding, and `typedNumbers: 'double'` encoding. It is a consistency check, not 
 mechanism; do not treat cursor contents as authenticated application input.
 Native query callbacks remain responsible for their own cursor format.
 
+Both the memory store and Datastore enforce the 4,096-character limit on the
+final encoded cursor. When a valid sort position or SDK cursor is too large
+after wrapping, the page still contains its rows and reports `more: true`
+without a cursor. Check both fields before continuing. Restart with a shorter
+sort key or a different page boundary if you need to traverse the whole
+result. Malformed or oversized raw SDK cursors still produce an error.
+
 Queries that filter and sort in process, which are the portable candidate path
 and query scan fallback described under
 [aggregate optimization](#aggregate-optimization), page through the same

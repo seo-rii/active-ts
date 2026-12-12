@@ -22,6 +22,7 @@ import {
 import { confirmTransactionRollback, markTransactionRollbackSkipped, ownErrorValue } from '../../core/error-classification.js';
 import {
 	ACTIVE_TS_ENTITY_KEY,
+	MAX_SAFE_CURSOR_LENGTH,
 	assertSafeCursor,
 	assertSafeEntityId,
 	assertSafeEntityIdArray,
@@ -5455,7 +5456,7 @@ function encodeDatastoreContinuationCursor(cursor: unknown, query: string) {
 	defineDataProperty(payload, 'query', query, { enumerable: true, configurable: true, writable: true });
 	defineDataProperty(payload, 'cursor', safeCursor, { enumerable: true, configurable: true, writable: true });
 	const encoded = Buffer.from(JSON_STRINGIFY(payload), 'utf8').toString('base64url');
-	return assertSafeCursor(encoded, 'Datastore continuation cursor')!;
+	return encoded.length > MAX_SAFE_CURSOR_LENGTH ? undefined : encoded;
 }
 
 function decodeDatastoreContinuationCursor(cursor: string, expectedQuery: string) {
@@ -5520,7 +5521,8 @@ function datastoreDirectQueryPageInfo(
 		if (rowCount === 0) return { more: false };
 		throw new ActiveTsValidationError('Datastore query returned a repeated non-empty page cursor.');
 	}
-	return { more: true, cursor: encodeDatastoreContinuationCursor(endCursor, query) };
+	const cursor = encodeDatastoreContinuationCursor(endCursor, query);
+	return cursor === undefined ? { more: true } : { more: true, cursor };
 }
 
 function datastoreQueryEntities(list: unknown) {
