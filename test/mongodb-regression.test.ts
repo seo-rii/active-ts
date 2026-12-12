@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { MongoError, ReadConcern, ReadPreference, WriteConcern } from 'mongodb';
+import { BSON, MongoError, ReadConcern, ReadPreference, WriteConcern } from 'mongodb';
 import type { ResolvedModelMeta } from '../src/index.js';
 import {
 	ActiveTsCommittedTransactionError,
@@ -1136,6 +1136,22 @@ test('MongoDB schema indexes preserve descending directions', async () => {
 	assert.deepEqual(createIndexCalls, [
 		{ keys: { handle: 1, score: -1 }, options: { name: 'handle_score_direction' } }
 	]);
+});
+
+test('MongoDB prefix filters retain embedded NULs through BSON serialization', async () => {
+	let pattern!: RegExp;
+	const store = await mongoAdapter({
+		find(filter: object) {
+			pattern = BSON.deserialize(BSON.serialize(filter)).$and[2].handle.$regex;
+			return { toArray: async () => [] };
+		}
+	});
+	for (const value of ['a\0b', '\0' + '12', 'a\\x00b', '.\\\0*']) {
+		await store.query(meta, { where: [{ field: 'handle', op: 'startsWith', value }], or: [], include: [], sort: [] });
+		assert.ok(pattern.test(`${value}rest`));
+		assert.equal(pattern.test(`other${value}`), false);
+		assert.equal(pattern.test(value.includes('\0') ? value.replace('\0', '\\x00') : 'a\0b'), false);
+	}
 });
 
 test('MongoDB limited direct queries report more with lookahead rows without cursor support', async () => {

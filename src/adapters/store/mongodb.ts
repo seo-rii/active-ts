@@ -239,8 +239,12 @@ function mongoWhereCondition(where: QueryPlan['where'][number]) {
 	if (where.op === 'arrayContains') return mongoFieldCondition(field, { $elemMatch: { $eq: where.value } });
 	if (where.op === 'textContains' || where.op === 'jsonContains')
 		throw new ActiveTsValidationError(`MongoDB operator "${where.op}" is not enabled by the portable adapter.`);
-	if (where.op === 'startsWith')
-		return mongoScalarFieldCondition(field, { $type: 'string', $regex: new RegExp(`^${escapeStringRegexp(String(where.value))}`) });
+	if (where.op === 'startsWith') {
+		// BSON encodes a regexp pattern as a C string. Escape embedded NULs
+		// after escaping the literal prefix so user backslashes stay literal.
+		const prefix = escapeStringRegexp(String(where.value)).replaceAll('\0', '\\x00');
+		return mongoScalarFieldCondition(field, { $type: 'string', $regex: new RegExp(`^${prefix}`) });
+	}
 	throw new ActiveTsValidationError(`MongoDB operator "${where.op}" is not allowed.`);
 }
 
