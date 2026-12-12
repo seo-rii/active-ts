@@ -24,17 +24,34 @@ let warned = new WeakMap<ActiveContext, Set<string>>();
 const PROMISE_THEN = Promise.prototype.then;
 
 type LazyLoadOptions = { full?: boolean; hooks?: boolean };
+type OwnerJoin = {
+	generation: number;
+	snapshot: ReturnType<typeof snapshotRelationOwnerLocalKey>;
+};
+type RelationLoad<T> = {
+	context: ActiveContext;
+	join: OwnerJoin;
+	promise: Promise<T | T[] | null>;
+};
+
+function sameJoin(previous: OwnerJoin, current: OwnerJoin) {
+	const left = previous.snapshot;
+	const right = current.snapshot;
+	return previous.generation === current.generation &&
+		left.key === right.key &&
+		left.targetJoinKey === right.targetJoinKey &&
+		(left.datastoreAncestor && datastoreKeyIdentity(left.datastoreAncestor)) ===
+			(right.datastoreAncestor && datastoreKeyIdentity(right.datastoreAncestor));
+}
 
 export function resetLazyLoadWarnings() {
 	warned = new WeakMap();
 }
 
 export class LazyRef<TModel = any> implements PromiseLike<TModel | TModel[] | null> {
-	private promise?: Promise<TModel | TModel[] | null>;
-	private promiseContext?: ActiveContext;
+	private cached?: RelationLoad<TModel>;
+	private full?: RelationLoad<TModel>;
 	private plannedLoad: boolean;
-	private ownerGeneration: number;
-	private ownerKey?: ReturnType<typeof snapshotRelationOwnerLocalKey>;
 
 	constructor(
 		private readonly context: ActiveContext,
@@ -43,7 +60,6 @@ export class LazyRef<TModel = any> implements PromiseLike<TModel | TModel[] | nu
 		planned: boolean
 	) {
 		this.plannedLoad = planned;
-		this.ownerGeneration = modelRelationGeneration(owner);
 	}
 
 	markPlanned() {
@@ -52,65 +68,39 @@ export class LazyRef<TModel = any> implements PromiseLike<TModel | TModel[] | nu
 
 	prime(value: TModel | TModel[] | null, options: { full?: boolean } = {}) {
 		const context = this.scopedContext('prime relations');
-		this.refreshOwnerKey(context);
+		const join = this.refreshOwnerKey(context);
 		this.plannedLoad = true;
-		this.promise = Promise.resolve(value);
-		this.promiseContext = context;
-		if (options.full) {
-			this.fullPromise = this.promise;
-			this.fullPromiseContext = context;
-		}
+		this.cached = { context, join, promise: Promise.resolve(value) };
+		if (options.full) this.full = this.cached;
 	}
 
 	clear() {
-		this.promise = undefined;
-		this.promiseContext = undefined;
-		this.fullPromise = undefined;
-		this.fullPromiseContext = undefined;
+		this.cached = undefined;
+		this.full = undefined;
 	}
 
 	load(options: LazyLoadOptions = {}) {
 		const context = this.scopedContext('load relations');
+		let join: OwnerJoin;
 		try {
-			this.refreshOwnerKey(context);
+			join = this.refreshOwnerKey(context);
 		} catch (error) {
 			this.clear();
 			return Promise.reject(error);
 		}
-		if (options.full) {
-			if (!this.fullPromise || this.fullPromiseContext !== context) {
-				this.warnIfUnplanned();
-				const promise = runTrackedContextOperation(() => context, async () => await this.loadNow(options));
-				this.fullPromise = promise;
-				this.fullPromiseContext = context;
-				this.promise = promise;
-				this.promiseContext = context;
-				void PROMISE_THEN.call(promise, undefined, () => {
-					if (this.fullPromise === promise && this.fullPromiseContext === context) {
-						this.fullPromise = undefined;
-						this.fullPromiseContext = undefined;
-					}
-					if (this.promise === promise && this.promiseContext === context) {
-						this.promise = undefined;
-						this.promiseContext = undefined;
-					}
-				});
-			}
-			return this.fullPromise;
-		}
-		if (!this.promise || this.promiseContext !== context) {
-			this.warnIfUnplanned();
-			const promise = runTrackedContextOperation(() => context, async () => await this.loadNow(options));
-			this.promise = promise;
-			this.promiseContext = context;
-			void PROMISE_THEN.call(promise, undefined, () => {
-				if (this.promise === promise && this.promiseContext === context) {
-					this.promise = undefined;
-					this.promiseContext = undefined;
-				}
-			});
-		}
-		return this.promise;
+		const full = options.full;
+		const cached = full ? this.full : this.cached;
+		if (cached?.context === context) return cached.promise;
+		this.warnIfUnplanned();
+		const promise = runTrackedContextOperation(() => context, () => this.loadNow(options, join));
+		const pending = { context, join, promise };
+		this.cached = pending;
+		if (full) this.full = pending;
+		void PROMISE_THEN.call(promise, undefined, () => {
+			if (this.full === pending) this.full = undefined;
+			if (this.cached === pending) this.cached = undefined;
+		});
+		return promise;
 	}
 
 	then<TResult1 = TModel | TModel[] | null, TResult2 = never>(
@@ -120,27 +110,17 @@ export class LazyRef<TModel = any> implements PromiseLike<TModel | TModel[] | nu
 		return this.load().then(onfulfilled, onrejected);
 	}
 
-	private fullPromise?: Promise<TModel | TModel[] | null>;
-	private fullPromiseContext?: ActiveContext;
-
-	private refreshOwnerKey(context: ActiveContext) {
-		const generation = modelRelationGeneration(this.owner);
-		const previous = this.ownerKey;
-		const current = snapshotRelationOwnerLocalKey(
-			context, context.meta(this.owner.constructor), this.owner, this.relation,
-			`${this.relation.name} relation owner`
-		);
-		// A model can be edited without save(), including by an afterQuery hook
-		// that runs after eager loading. Neither cached projection survives a new join.
-		if (previous && (
-			this.ownerGeneration !== generation ||
-			previous.key !== current.key ||
-			previous.targetJoinKey !== current.targetJoinKey ||
-			(previous.datastoreAncestor && datastoreKeyIdentity(previous.datastoreAncestor)) !==
-				(current.datastoreAncestor && datastoreKeyIdentity(current.datastoreAncestor))
-		)) this.clear();
-		this.ownerKey = current;
-		this.ownerGeneration = generation;
+	private refreshOwnerKey(context: ActiveContext): OwnerJoin {
+		const current = {
+			generation: modelRelationGeneration(this.owner),
+			snapshot: snapshotRelationOwnerLocalKey(
+				context, context.meta(this.owner.constructor), this.owner, this.relation,
+				`${this.relation.name} relation owner`
+			)
+		};
+		if (this.cached && !sameJoin(this.cached.join, current)) this.cached = undefined;
+		if (this.full && !sameJoin(this.full.join, current)) this.full = undefined;
+		return current;
 	}
 
 	private scopedContext(operation: string) {
@@ -152,7 +132,7 @@ export class LazyRef<TModel = any> implements PromiseLike<TModel | TModel[] | nu
 		return context;
 	}
 
-	private async loadNow(options: LazyLoadOptions = {}) {
+	private async loadNow(options: LazyLoadOptions, join: OwnerJoin) {
 		const context = this.scopedContext('load relations');
 		const ownerMeta = context.meta(this.owner.constructor as ModelConstructor);
 		const expectedOwnerId = valueFor(this.owner.data, ownerMeta.idField);
@@ -188,6 +168,9 @@ export class LazyRef<TModel = any> implements PromiseLike<TModel | TModel[] | nu
 			this.relation,
 			`beforeRelationLoad ${ownerMeta.name}.${this.relation.name} target`
 		);
+		// A beforeRelationLoad hook can change the key used for this lookup.
+		// Keep that snapshot on this load only, even if a newer one has started.
+		join.snapshot = ownerLocalKeySnapshot;
 		let result = await this.resolveNow(options);
 		this.scopedContext('load relations');
 		if (emitHooks) {
