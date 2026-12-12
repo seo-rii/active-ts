@@ -1331,8 +1331,10 @@ Built-in search adapters keep the projected document's id field as the logical
 model id. Algolia, Elasticsearch, and OpenSearch require each ordinary hit's
 canonical backend `objectID`/`_id` to agree with that logical id, including its
 string/number type. Missing, malformed, or conflicting identities reject the
-response. For ancestor-backed Datastore search sync, the separate bounded
-backend document key follows the Datastore identity rules.
+response. For Datastore ancestor models and root models with a physical
+Datastore search scope, the backend key contains a digest. The hit must
+include its logical id. The adapter verifies the digest against that id,
+the store scope and any declared ancestor fields before returning the hit.
 
 Algolia continuation cursors are opaque, versioned tokens bound to the physical
 index, logical ID field, query text, native filters, projection, and requested

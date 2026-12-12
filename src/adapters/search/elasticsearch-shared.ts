@@ -15,13 +15,13 @@ import { snapshotSearchAdapterModel } from '../../core/adapter-model.js';
 import {
 	assertSafeSearchQuery,
 	markProjectingSearchAdapter,
-	markSearchDocumentIdentity,
 	normalizeSearchAdapterOptions,
 	normalizeSearchWriteOptions,
 	projectSearchDocument,
 	rejectUnsupportedSearchOption,
 	searchDocumentIdentity,
 	searchFieldsForAdapter,
+	searchHitDocumentIdentity,
 	searchProjectionFieldsForAdapter,
 	searchIndexesForAdapter
 } from '../../core/search-utils.js';
@@ -437,13 +437,15 @@ function elasticsearchSearchHit(hit: any, model: ResolvedModelMeta, adapterKind:
 		: clean;
 	const logicalId = row[model.idField];
 	assertSafeEntityId(logicalId, `Elasticsearch hit ${model.idField}`);
-	if (!model.datastore?.ancestor && idFromElasticsearchHit(hit, model) !== logicalId) {
+	const document = projectSearchDocument(model, adapterKind, logicalId, row);
+	if (model.datastore?.ancestor || model.datastoreSearchScope !== undefined) {
+		if (ownOptionValue(hit, '_id') !== searchHitDocumentIdentity(document)) {
+			throw new ActiveTsValidationError('Elasticsearch hit _id does not match its Datastore document identity.');
+		}
+	} else if (idFromElasticsearchHit(hit, model) !== logicalId) {
 		throw new ActiveTsValidationError('Elasticsearch hit _id does not match its logical model id.');
 	}
-	return markSearchDocumentIdentity(
-		projectSearchDocument(model, adapterKind, logicalId, row),
-		documentIdentityFromElasticsearchHit(hit, model)
-	);
+	return document;
 }
 
 function elasticsearchHits(response: unknown): any[] {
@@ -680,18 +682,13 @@ function idFromElasticsearchHit(hit: any, model: ResolvedModelMeta) {
 	if (typeof id !== 'string') {
 		throw new ActiveTsValidationError(`Elasticsearch hit missing string _id for "${model.idField}" fallback.`);
 	}
-	if (model.datastore?.ancestor) {
+	if (model.datastore?.ancestor || model.datastoreSearchScope !== undefined) {
+		const kind = model.datastore?.ancestor ? 'ancestor' : 'root';
 		throw new ActiveTsValidationError(
-			`Elasticsearch hit for Datastore ancestor model "${model.name}" must include "${model.idField}".`
+			`Elasticsearch hit for Datastore ${kind} model "${model.name}" must include "${model.idField}".`
 		);
 	}
 	return entityIdFromCanonicalKey(id, `Elasticsearch hit _id "${id}"`);
-}
-
-function documentIdentityFromElasticsearchHit(hit: any, model: ResolvedModelMeta) {
-	const id = ownOptionValue(hit, '_id');
-	if (typeof id !== 'string') return undefined;
-	return model.datastore?.ancestor ? id : undefined;
 }
 
 function isMissingDocumentError(error: unknown) {
