@@ -9,6 +9,7 @@ import {
 	ActiveTsNotFoundError,
 	ActiveTsUnknownTransactionOutcomeError,
 	ActiveTsValidationError,
+	MemoryStoreAdapter,
 	Model,
 	createActiveTs,
 	defineModel
@@ -1152,6 +1153,26 @@ test('MongoDB prefix filters retain embedded NULs through BSON serialization', a
 		assert.equal(pattern.test(`other${value}`), false);
 		assert.equal(pattern.test(value.includes('\0') ? value.replace('\0', '\\x00') : 'a\0b'), false);
 	}
+});
+
+test('MongoDB string extrema use the same UTF-16 order as Memory after a scan', async () => {
+	const rows = [{ id: 1, handle: '\uE000' }, { id: 2, handle: '\u{10000}' }];
+	const collection = {
+		find: () => ({ toArray: async () => rows.map((row) => ({ ...row, _id: `number:${row.id}` })) })
+	};
+	const plan = { where: [], or: [], aggregates: [
+		{ op: 'min' as const, as: 'low', field: 'handle' },
+		{ op: 'max' as const, as: 'high', field: 'handle' }
+	] };
+	const model: ResolvedModelMeta = { ...meta, fieldTypes: new Map([['handle', 'string']]) };
+	const memory = new MemoryStoreAdapter();
+	for (const row of rows) await memory.create(model, row.id, row);
+	const strict = await mongoAdapter(collection);
+	await assert.rejects(strict.aggregate!(model, plan), /allowAggregateScanFallback/);
+	const mongo = await mongoAdapter(collection, [{ name: model.name }], { allowAggregateScanFallback: true });
+	const actual = await mongo.aggregate!(model, plan);
+	assert.deepEqual(actual, { low: '\u{10000}', high: '\uE000' });
+	assert.deepEqual(actual, await memory.aggregate(model, plan));
 });
 
 test('MongoDB limited direct queries report more with lookahead rows without cursor support', async () => {
