@@ -620,30 +620,51 @@ failures, not a replacement for durable outbox storage.
 
 ## Soft Delete
 
-The soft-delete plugin adds a default `deletedAt = null` query/aggregate filter
-for selected models. Use `softDelete()` to mark a row instead of hard-deleting
-it:
+`createSoftDeletePlugin()` filters queries and aggregates for the selected
+models. Pass the same options to `softDelete()` and `restore()` so they write
+the field the plugin checks. The helpers read their fourth argument independently
+of the plugin. Omitting it uses `deletedAt` and the current time, which can leave
+a row visible when the plugin checks a different field.
 
-```ts doc-test=fragment
+This example uses a fixed clock for a reproducible deletion timestamp. Omit
+`now` to use the current time.
+
+```ts doc-test=typecheck
+import {
+	MemoryStoreAdapter, Model, createActiveTs, createSoftDeletePlugin,
+	defineModel, restore, softDelete
+} from 'active-ts';
+
+class AccountModel extends Model<{ id: number; archivedAt?: string | null }> {}
+defineModel('account').attach(AccountModel);
+
+const options = {
+	models: ['account'],
+	field: 'archivedAt',
+	now: () => '2026-05-13T00:00:00.000Z'
+};
 const context = createActiveTs({
-	stores: { default: store },
-	plugins: [createSoftDeletePlugin({ models: ['account'] })]
+	stores: { default: new MemoryStoreAdapter() },
+	plugins: [createSoftDeletePlugin(options)]
 });
+const Account = AccountModel.use(context);
 
-await softDelete(Account, 1, context);
+await Account.create({ id: 1 });
+await softDelete(Account, 1, context, options);
 await Account.onlyDeleted().load();
 await Account.withDeleted().load();
-await restore(Account, 1, context);
+await restore(Account, 1, context, options);
 ```
 
-`onlyDeleted()` and `withDeleted()` are query helpers. `restore()` clears the
-configured soft-delete field and saves the row.
+The plugin snapshots its settings at creation, so keep `options` unchanged.
+`models` selects which models the plugin filters. The write helpers operate
+on the model passed to them. `restore()` saves `null` in the configured field.
 
-The default live-row filter treats missing `deletedAt` as null. Stores such as
+The default live-row filter treats a missing marker as null. Stores such as
 Firestore and Datastore do not guarantee that backend null filters match
 missing fields, so the plugin fails fast on those adapters unless you have
-backfilled/materialized `deletedAt: null` on all live rows and opt in with
-`createSoftDeletePlugin({ materializedNulls: true })`.
+backfilled the marker with `null` on all live rows and set
+`materializedNulls: true` in the same options.
 
 ## Optimistic Locking
 

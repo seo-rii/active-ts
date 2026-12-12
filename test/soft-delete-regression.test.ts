@@ -586,6 +586,37 @@ test('soft delete fails fast on stores without missing-field null semantics unle
 	]);
 });
 
+test('shared plugin and helper options use the same custom field and clock through restore', async () => {
+	class AccountModel extends Model<{ id: number; archivedAt?: string | null }> {}
+	defineModel('account').attach(AccountModel);
+	const options = {
+		models: ['account'],
+		field: 'archivedAt',
+		now: () => '2026-05-13T00:00:00.000Z'
+	};
+	const store = new MemoryStoreAdapter();
+	const context = createActiveTs({
+		stores: { default: store },
+		plugins: [createSoftDeletePlugin(options)]
+	});
+	const Account = AccountModel.use(context);
+	await Account.create({ id: 1 });
+	await Account.create({ id: 2 });
+
+	await softDelete(Account, 1, context, options);
+	assert.deepEqual(store.dump('account'), [
+		{ id: 1, archivedAt: options.now() },
+		{ id: 2, archivedAt: null }
+	]);
+	assert.deepEqual((await Account.query().load()).list.map((row) => row.id), [2]);
+	assert.deepEqual((await Account.onlyDeleted().load()).list.map((row) => row.id), [1]);
+
+	await restore(Account, 1, context, options);
+	assert.deepEqual(store.dump('account')[0], { id: 1, archivedAt: null });
+	assert.equal(await Account.count(), 2);
+	assert.equal(await Account.onlyDeleted().count(), 0);
+});
+
 test('soft delete helpers use bound model context when no explicit context is provided', async () => {
 	const defaultStore = new MemoryStoreAdapter();
 	const boundStore = new MemoryStoreAdapter();
