@@ -14,3 +14,18 @@ test('a rejected whereAny does not leave the first valid branch on the builder',
 	assert.throws(() => query.whereAny({ id: 2 }, {}), /at least one where condition/);
 	assert.equal(await query.count(), 1);
 });
+
+test('changing a plan from OR to a single filter retains global constraints', async () => {
+	class Record extends Model<Row> {}
+	defineModel<Row>('query_scopes').scope('five', () => ({ n: 5 })).hooks({
+		beforeQuery({ plan }) { plan!.where = []; plan!.or = []; },
+		beforeAggregate({ plan }) { plan!.where = []; plan!.or = []; }
+	}).attach(Record);
+	const store = new MemoryStoreAdapter();
+	const Bound = Record.use(createActiveTs({ stores: { default: store } }));
+	await store.seed('query_scopes', [{ id: 1, n: 5 }, { id: 2, n: 6 }]);
+	for (const query of [Bound.query().scope('five'), Bound.query().scope('five').whereAny({ id: 1 }, { id: 2 })]) {
+		assert.equal((await query.load()).list.length, 1);
+		assert.equal(await query.count(), 1);
+	}
+});

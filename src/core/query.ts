@@ -1619,7 +1619,7 @@ export class QueryBuilder<TModel extends { data: any }, TData extends Record<str
 		meta: ResolvedModelMeta,
 		context: ActiveContext
 	): Promise<QueryResult<TModel>> {
-		const baseWhere = initialPlan.or.length ? this.compileBaseConstraints() : [];
+		const baseWhere = initialPlan.or.length ? this.compileBaseConstraints() : cloneWhereEntries(this.constraints);
 		const protectedMeta = clonePlanMeta(initialPlan.meta);
 		const before = await context.runHooks('beforeQuery', {
 			model: meta,
@@ -1719,7 +1719,7 @@ export class QueryBuilder<TModel extends { data: any }, TData extends Record<str
 		const context = this.activeContext('run aggregate queries');
 		const meta = context.meta(this.model);
 		const queryPlan = this.compilePlan(meta.idField);
-		const baseWhere = queryPlan.or.length ? this.compileBaseConstraints() : [];
+		const baseWhere = queryPlan.or.length ? this.compileBaseConstraints() : cloneWhereEntries(this.constraints);
 		const protectedMeta = clonePlanMeta(queryPlan.meta);
 		const plan: AggregatePlan<TData> = {
 			where: queryPlan.where,
@@ -1868,8 +1868,8 @@ export class QueryBuilder<TModel extends { data: any }, TData extends Record<str
 	private reapplyBaseConstraints<TPlan extends QueryPlan<TData> | AggregatePlan<TData>>(
 		plan: TPlan, baseWhere: QueryPlan<TData>['where']
 	): TPlan {
-		if (!plan.or.length) return plan;
 		if (!baseWhere.length) return plan;
+		if (!plan.or.length) return { ...plan, where: mergeWhereConstraints(baseWhere, plan.where) };
 		const or: TPlan['or'] = [] as TPlan['or'];
 		for (let index = 0; index < plan.or.length; index++) {
 			or[index] = constrainOrBranch(plan.or[index], baseWhere);
