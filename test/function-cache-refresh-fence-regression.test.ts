@@ -294,3 +294,31 @@ test('refresh singleflight remains shared while afterCacheSet hooks finish', asy
 	assert.deepEqual(await second, { revision: 1 });
 	assert.equal(calls, 1);
 });
+
+for (const singleFlight of [true, false]) {
+	test(`a slow persistent miss cannot overwrite a later set (singleFlight=${singleFlight})`, async () => {
+		const started = deferred();
+		const release = deferred();
+		class SlowRead extends MemoryCacheAdapter {
+			override async getMany(keys: string[]) {
+				const snapshot = await super.getMany(keys);
+				started.resolve();
+				await release.promise;
+				return snapshot;
+			}
+		}
+		const adapter = new SlowRead();
+		const cache = createFunctionCache({
+			prefix: `set-during-miss-${singleFlight}`, cache: adapter, singleFlight, factory: () => 1
+		});
+		const pending = cache.get(1);
+		await started.promise;
+		await cache.set(1, 2);
+		assert.equal(await cache.peek(1), 2);
+		release.resolve();
+		assert.equal(await pending, 1);
+		assert.equal(await cache.peek(1), 2);
+		assert.deepEqual(Object.values(adapter.snapshot()).map(entry => entry.value), [2]);
+		assert.equal(cache.stats.sets, 1);
+	});
+}
