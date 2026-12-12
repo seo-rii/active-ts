@@ -662,7 +662,8 @@ export class ActiveFunctionCache<TInput, TValue> {
 			return { found: false, stale: false };
 		}
 		if (entry.expires !== undefined && entry.expires <= Date.now()) {
-			if (options.allowStale && entry.staleUntil !== undefined && entry.staleUntil > Date.now()) {
+			if (entry.staleUntil !== undefined && entry.staleUntil > Date.now()) {
+				if (!options.allowStale) return { found: false, stale: false };
 				return { found: true, stale: true, value: cloneFunctionCacheValue(entry.value) };
 			}
 			MAP_DELETE.call(this.memory, key);
