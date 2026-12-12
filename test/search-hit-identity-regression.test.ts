@@ -40,7 +40,7 @@ for (const backend of ['algolia', 'elasticsearch', 'opensearch'] as const) {
 		const result = await search();
 		assert.deepEqual(result.list, [row]);
 		assert.equal(searchHitDocumentIdentity(result.list[0]), identity);
-		await assert.rejects(adapter.search({ ...scoped, datastoreSearchScope: scope('two') }, 'needle'));
+		await assert.rejects(adapter.search({ ...scoped, datastoreSearchScope: scope('two') }, 'needle', {}));
 		const source = backend === 'algolia' ? hit : hit._source;
 		source.id = '1';
 		await assert.rejects(search());
