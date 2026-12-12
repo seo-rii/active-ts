@@ -8,7 +8,7 @@ type BlockedPartialOperations = 'save' | 'delete' | 'include' | 'ref' | 'view' |
 export type PartialModel<
 	TModel extends { data: Record<string, any> },
 	TSelectedData extends Record<string, any> = Partial<TModel['data']>
-> = Omit<TModel, 'data' | BlockedPartialOperations> & {
+> = Pick<TModel, Extract<'id', keyof TModel>> & {
 	readonly data: TSelectedData;
 } & {
 	[TOperation in BlockedPartialOperations]: never;

@@ -242,7 +242,7 @@ export class LazyRef<TModel = any> implements PromiseLike<TModel | TModel[] | nu
 				[{ field: this.relation.foreignKey, op: '=', value: localValue }],
 				[this.relation.foreignKey, ...this.relation.preload]
 			);
-			if (select) query.select(...select);
+			if (select) query = query.select(...select);
 		}
 		const limited = !canMatchTargetAncestorFields && this.relation.kind === 'one';
 		const rows = limited
