@@ -5679,3 +5679,31 @@ test('memory outbox reserves event IDs across pending and dead-letter collection
 	assert.deepEqual((await outbox.list()).map(item => item.id), ['pending']);
 	assert.deepEqual((await outbox.listDeadLetters()).map(item => item.id), ['failed']);
 });
+
+test('memory outbox keeps reserved IDs aligned with partial drains and failed batches', async () => {
+	const outbox = new MemoryOutboxAdapter();
+	const time = '2026-10-13T00:00:00.000Z';
+	const item = (id: string) => ({ id, model: 'outbox_transaction_account', modelId: 1,
+		operation: 'update' as const, createdAt: time });
+	const failure = (id: string) => ({
+		identity: { id }, event: item(id),
+		attempt: 1, maxAttempts: 2, failedAt: time, retryAt: time, error: 'delivery failed'
+	});
+
+	await outbox.append(item('first'));
+	await outbox.append(item('second'));
+	const [first] = await outbox.drain({ limit: 1 });
+	await assert.rejects(outbox.requeue([first, item('second')]), /already exists/);
+	await outbox.requeue([first]);
+	await assert.rejects(outbox.append(item('first')), /already exists/);
+	assert.deepEqual((await outbox.drain({ limit: 1 })).map(row => row.id), ['first']);
+	await assert.rejects(outbox.retry([failure('third'), failure('second')]), /already exists/);
+	await outbox.retry([failure('third')]);
+	await assert.rejects(outbox.append(item('third')), /already exists/);
+	await assert.rejects(outbox.deadLetter([failure('fourth'), failure('third')]), /already exists/);
+	await outbox.deadLetter([failure('fourth')]);
+	await assert.rejects(outbox.append(item('fourth')), /already exists/);
+	await outbox.append(item('first'));
+	assert.deepEqual((await outbox.list()).map(row => row.id), ['third', 'second', 'first']);
+	assert.deepEqual((await outbox.listDeadLetters()).map(row => row.id), ['fourth']);
+});

@@ -1,7 +1,7 @@
 // In-memory outbox storage and queue mutation.
 import { ActiveTsConflictError } from './errors.js';
 import { snapshotArrayInput } from './array-input.js';
-import { SET_ADD, SET_HAS } from './collection-intrinsics.js';
+import { SET_ADD, SET_DELETE, SET_HAS } from './collection-intrinsics.js';
 import type { OutboxAdapter, OutboxBatchOptions, OutboxDeliveryFailure, OutboxEvent } from './outbox-types.js';
 import { normalizeOutboxBatchLimit, sanitizeOutboxDeliveryFailureBatch, sanitizeOutboxEvent } from './outbox-validation.js';
 import { blockOutboxEntityOrderKeys, isOutboxDeliveryAvailable, outboxDeadLetterEvent, outboxEntityOrderBlockKeys, outboxEntityOrderCheckKeys, outboxEntityOrderKeysBlocked, outboxRetryEvent } from './outbox-protocol.js';
@@ -9,11 +9,14 @@ import { blockOutboxEntityOrderKeys, isOutboxDeliveryAvailable, outboxDeadLetter
 export class MemoryOutboxAdapter implements OutboxAdapter {
 	private readonly events: OutboxEvent[] = [];
 	private readonly deadLetters: OutboxEvent[] = [];
+	// An ID remains reserved in either collection until the pending event is drained.
+	private readonly reservedIds = new Set<string>();
 
 	async append(event: OutboxEvent): Promise<void | OutboxEvent> {
 		const normalized = sanitizeOutboxEvent(event, { requireModelId: false });
-		this.assertAvailableIds([normalized], 'memory outbox append event');
+		this.assertAvailableId(normalized.id);
 		this.events[this.events.length] = normalized;
+		SET_ADD.call(this.reservedIds, normalized.id);
 		return sanitizeOutboxEvent(normalized, { requireModelId: false });
 	}
 
@@ -62,6 +65,7 @@ export class MemoryOutboxAdapter implements OutboxAdapter {
 			drained[drained.length] = event;
 		}
 		replaceMemoryOutboxEvents(this.events, retained);
+		for (const event of drained) SET_DELETE.call(this.reservedIds, event.id);
 		return drained;
 	}
 
@@ -71,8 +75,7 @@ export class MemoryOutboxAdapter implements OutboxAdapter {
 		for (let index = 0; index < safeEvents.length; index++) {
 			normalized[index] = sanitizeOutboxEvent(safeEvents[index], { requireModelId: false });
 		}
-		this.assertAvailableIds(normalized, 'memory outbox requeue events');
-		prependMemoryOutboxEvents(this.events, normalized);
+		this.prepend(normalized, 'memory outbox requeue events');
 	}
 
 	async retry(failures: OutboxDeliveryFailure[]) {
@@ -81,43 +84,43 @@ export class MemoryOutboxAdapter implements OutboxAdapter {
 		for (let index = 0; index < normalized.length; index++) {
 			events[index] = outboxRetryEvent(normalized[index]);
 		}
-		this.assertAvailableIds(events, 'memory outbox retry failures');
-		prependMemoryOutboxEvents(this.events, events);
+		this.prepend(events, 'memory outbox retry failures');
 	}
 
 	async deadLetter(failures: OutboxDeliveryFailure[]) {
 		const normalized = sanitizeOutboxDeliveryFailureBatch(failures, 'memory outbox dead-letter failures', true);
 		const events: OutboxEvent[] = [];
-		const existing = this.reservedIds();
+		const incoming = new Set<string>();
 		for (let index = 0; index < normalized.length; index++) {
 			const event = outboxDeadLetterEvent(normalized[index]);
-			if (SET_HAS.call(existing, event.id)) {
+			if (SET_HAS.call(this.reservedIds, event.id) || SET_HAS.call(incoming, event.id)) {
 				throw new ActiveTsConflictError(`Memory outbox dead-letter event id "${event.id}" already exists.`);
 			}
-			SET_ADD.call(existing, event.id);
-			events[events.length] = event;
+			SET_ADD.call(incoming, event.id);
+			events[index] = event;
 		}
-		for (const event of events) this.deadLetters[this.deadLetters.length] = event;
+		for (const event of events) {
+			this.deadLetters[this.deadLetters.length] = event;
+			SET_ADD.call(this.reservedIds, event.id);
+		}
 	}
 
-	private reservedIds() {
-		const existing = new Set<string>();
-		for (const event of this.events) SET_ADD.call(existing, event.id);
-		for (const event of this.deadLetters) SET_ADD.call(existing, event.id);
-		return existing;
-	}
-
-	private assertAvailableIds(events: readonly OutboxEvent[], context: string) {
-		const existing = this.reservedIds();
+	private prepend(events: OutboxEvent[], context: string) {
 		const incoming = new Set<string>();
 		for (const event of events) {
 			if (SET_HAS.call(incoming, event.id)) {
 				throw new ActiveTsConflictError(`${context} contains duplicate event id "${event.id}".`);
 			}
 			SET_ADD.call(incoming, event.id);
-			if (SET_HAS.call(existing, event.id)) {
-				throw new ActiveTsConflictError(`Memory outbox event id "${event.id}" already exists.`);
-			}
+			this.assertAvailableId(event.id);
+		}
+		prependMemoryOutboxEvents(this.events, events);
+		for (const event of events) SET_ADD.call(this.reservedIds, event.id);
+	}
+
+	private assertAvailableId(id: string) {
+		if (SET_HAS.call(this.reservedIds, id)) {
+			throw new ActiveTsConflictError(`Memory outbox event id "${id}" already exists.`);
 		}
 	}
 }
