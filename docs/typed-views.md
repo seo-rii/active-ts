@@ -32,6 +32,42 @@ Callbacks are captured when the frozen descriptor is created. Configuration acce
 
 `parse` is public so a transport layer can reuse the output contract. Calling it alone does not load or authorize a model. If a parser transforms rather than merely validates, do not apply it twice; a transport integration must choose an explicit validation/serialization boundary.
 
+## Apply a policy and view to an existing row
+
+When another service has already loaded the row, use `createViewContext()` to avoid registering a store just to evaluate a policy and a view. Create one context per request and pass it to the model explicitly. Keep the row and the viewer scoped to the same request.
+
+```ts doc-test=typecheck
+import { createViewContext, defineModel, defineTypedView, Model } from 'active-ts';
+
+type NoteRow = { id: number; ownerId: number; title: string; body: string };
+class Note extends Model<NoteRow> {}
+
+const title = defineTypedView<NoteRow>()({
+  name: 'title',
+  resolve: ({ data }) => data.title,
+  parse(value) {
+    if (typeof value !== 'string') throw new TypeError('Invalid title');
+    return value;
+  }
+});
+
+defineModel<NoteRow>({ name: 'note', cache: false })
+  .id('id')
+  .policy('read', ({ data, viewer }) => typeof viewer === 'number' && data.ownerId === viewer)
+  .view(title)
+  .attach(Note);
+
+export async function readTitle(row: NoteRow, viewerId: number) {
+  const note = new Note(row, createViewContext());
+  if (!(await note.can('read', viewerId))) throw new Error('Denied');
+  return note.view(title, viewerId);
+}
+```
+
+Each call creates a fresh context with its own model metadata and loaders. It has no store, cache or search adapter. Operations that reach a store lookup, such as loading or creating a row, fail with `ActiveTsConfigurationError`. A model constructed from a row remains unpersisted and cannot be saved. Models that require a distributed cache still need a configured context.
+
+Only models bound to this context use it. Unbound calls keep their usual context. Your callbacks can still call other services. Use `createActiveTs` when policies or views need registered adapters.
+
 ## Boundaries that remain unchanged
 
 Views do not authorize reads. Perform request-level checks, tenant-scoped lookup and record policies before exposing data. Partial projected models cannot run views. Both callbacks remain inside the existing tracked view operation. An awaited parser rejection inside a transaction rolls back surrounding writes. Models returned after successful commit intentionally rebind to their root context and can be read or saved afterward; they are not expired transaction handles.

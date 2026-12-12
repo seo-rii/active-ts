@@ -143,6 +143,7 @@ export {
 	assertContextBoundSearchAdapter,
 	createActiveTs,
 	createActiveTsAsync,
+	createViewContext,
 	setDefaultContext,
 	getCurrentDefaultContext,
 	clearDefaultContext,
