@@ -1186,7 +1186,7 @@ function scalarAggregateValue(result: AggregateResult, alias: string) {
 }
 
 export class QueryBuilder<TModel extends { data: any }, TData extends Record<string, any> = TModel['data']> {
-	private readonly plan: QueryPlan<TData> = {
+	private plan: QueryPlan<TData> = {
 		where: [],
 		or: [],
 		sort: [],
@@ -1315,8 +1315,13 @@ export class QueryBuilder<TModel extends { data: any }, TData extends Record<str
 		for (let index = 0; index < fields.length; index++) {
 			select[index] = assertSafeFieldPath(fields[index], 'select field');
 		}
-		this.plan.select = select;
-		return this as unknown as QueryBuilder<PartialModel<TModel, Partial<TData>>, TData>;
+		// Changing the projected type must not narrow a builder through aliases
+		// that still promise a full model or a different set of fields.
+		const projected = new QueryBuilder<TModel, TData>(this.context, this.model, this.retainRelationInstantiationData);
+		projected.plan = cloneQueryBranch(this.plan);
+		projected.plan.select = select;
+		for (const entry of cloneWhereEntries(this.constraints)) projected.constraints.push(entry);
+		return projected as unknown as QueryBuilder<PartialModel<TModel, Partial<TData>>, TData>;
 	}
 
 	include(...relations: IncludeSpec[]) {
@@ -2069,7 +2074,7 @@ export async function preloadIncludes(
 										[{ field: relation.foreignKey, op: 'in', value: chunk }],
 										[relation.foreignKey, ...relation.preload]
 									);
-									if (select) query.select(...select);
+									if (select) query = query.select(...select);
 								}
 								for (const targetItem of await loadCompleteRelationQuery(query)) {
 									const foreignValue = valueFor(targetItem.data, relation.foreignKey);
@@ -2099,7 +2104,7 @@ export async function preloadIncludes(
 					} else {
 						const loaded: any[] = [];
 						for (const chunk of chunkArray(values, MAX_PORTABLE_IN_VALUES)) {
-							const query = new QueryBuilder<any>(context, target, true).where(relation.foreignKey, 'in', chunk);
+							let query = new QueryBuilder<any>(context, target, true).where(relation.foreignKey, 'in', chunk);
 							if (!nested.length && relation.preload?.length) {
 								const select = relationPreloadSelectFields(
 									context,
@@ -2107,7 +2112,7 @@ export async function preloadIncludes(
 									[{ field: relation.foreignKey, op: 'in', value: chunk }],
 									[relation.foreignKey, ...relation.preload]
 								);
-								if (select) query.select(...select);
+								if (select) query = query.select(...select);
 							}
 							loaded.push(...await loadCompleteRelationQuery(query));
 						}

@@ -308,7 +308,20 @@ Use explicit containment operators: `arrayContains`, `textContains`, and
 ambiguous across document, relational, and search backends.
 Portable `textContains` is case-insensitive and matches scalar strings or
 string-array elements; use `arrayContains` for exact array membership.
-`select()` returns partial model instances: active-ts always includes the
+`select()` returns a new builder. Keep its return value when migrating code that
+previously called `query.select('name')` for its side effects. Otherwise a later
+`query.load()` uses the original full projection. For example, use
+`const names = query.select('name')` followed by `await names.load()`.
+The two builders keep independent filters, scopes and ordering. Other fluent
+methods such as `where()` continue to mutate their receiver.
+
+Partial results expose the selected data and identity. Custom model methods
+can require omitted fields, so call them on a full read. When a relation uses
+`preload` fields, the explicit generic on `ref<Child>()` cannot describe which
+fields have been selected. Use `ref<Child>('child').load({ full: true })`
+before using methods that require the complete child.
+
+For a partial model instance active-ts always includes the
 model id field in the projection and skips full read validation for projected
 rows because non-selected required fields may be absent. Partial instances are
 read-only ORM objects: `save()`, `include()`, `ref()`, views, and policies fail
