@@ -651,14 +651,25 @@ const Account = AccountModel.use(context);
 
 await Account.create({ id: 1 });
 await softDelete(Account, 1, context, options);
-await Account.onlyDeleted().load();
-await Account.withDeleted().load();
+
+await Account.query().find(1).load();       // null
+await Account.find(1).load();               // archived account
+await Account.onlyDeleted().find(1).load(); // archived account
+
 await restore(Account, 1, context, options);
+await Account.query().find(1).load();       // restored account
 ```
 
 The plugin snapshots its settings at creation, so keep `options` unchanged.
 `models` selects which models the plugin filters. The write helpers operate
 on the model passed to them. `restore()` saves `null` in the configured field.
+
+Use `Account.query().find(id).load()` for ordinary reads that should hide
+deleted rows. For recovery, `Account.find(id).load()` reads by primary key
+and can return a deleted row. This direct lookup skips the plugin's query
+filter both on an entity cache hit and on a store read. Use
+`Account.onlyDeleted()` to query deleted rows or `Account.withDeleted()` to
+query both live and deleted rows.
 
 The default live-row filter treats a missing marker as null. Stores such as
 Firestore and Datastore do not guarantee that backend null filters match

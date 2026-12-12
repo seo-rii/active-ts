@@ -617,6 +617,40 @@ test('shared plugin and helper options use the same custom field and clock throu
 	assert.equal(await Account.onlyDeleted().count(), 0);
 });
 
+for (const cached of [false, true]) {
+	test(`only direct finds see deleted rows by default ${cached ? 'with' : 'without'} entity caching`, async () => {
+		class RecordModel extends Model<{ id: number; deletedAt?: string | null }> {}
+		const name = cached ? 'cached_delete_lookup' : 'delete_lookup';
+		defineModel({ name, ...(cached ? { cache: { ttl: 60 } } : {}) }).attach(RecordModel);
+		const cache = cached ? new MemoryCacheAdapter() : undefined;
+		const context = createActiveTs({
+			stores: { default: new MemoryStoreAdapter() },
+			...(cache ? { caches: { default: cache } } : {}),
+			plugins: [createSoftDeletePlugin({ models: [name] })]
+		});
+		const Record = RecordModel.use(context);
+		const timestamp = '2026-05-13T00:00:00.000Z';
+		await Record.create({ id: 1 });
+		assert.equal((await Record.find(1).load())?.data.deletedAt, null);
+		await softDelete(Record, 1, context, { now: () => timestamp });
+
+		cache?.resetStats();
+		assert.equal((await Record.find(1).load())?.data.deletedAt, timestamp);
+		if (cache) assert.equal(cache.stats.misses, 1);
+		assert.equal(await Record.query().find(1).load(), null);
+		assert.equal((await Record.find(1).load())?.data.deletedAt, timestamp);
+		if (cache) assert.equal(cache.stats.hits, 1);
+		assert.equal(await Record.query().find(1).load(), null);
+		assert.equal((await Record.onlyDeleted().find(1).load())?.data.deletedAt, timestamp);
+		assert.equal((await Record.withDeleted().find(1).load())?.data.deletedAt, timestamp);
+
+		await restore(Record, 1, context);
+		assert.equal((await Record.find(1).load())?.data.deletedAt, null);
+		assert.equal((await Record.query().find(1).load())?.data.deletedAt, null);
+		assert.equal(await Record.onlyDeleted().find(1).load(), null);
+	});
+}
+
 test('soft delete helpers use bound model context when no explicit context is provided', async () => {
 	const defaultStore = new MemoryStoreAdapter();
 	const boundStore = new MemoryStoreAdapter();
