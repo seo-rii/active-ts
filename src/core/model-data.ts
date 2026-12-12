@@ -1,4 +1,5 @@
 import { datastoreKeyIdentity } from './datastore-key.js';
+import { MAP_SIZE } from './collection-intrinsics.js';
 import { ActiveTsValidationError, safeErrorMessage } from './errors.js';
 import { applyFieldCodecs } from './field-codecs.js';
 import { applyFieldTypeTransforms } from './field-types.js';
@@ -37,7 +38,11 @@ export function encodeWriteData(meta: ResolvedModelMeta, data: any) {
 }
 
 export function validateDecodedData(meta: ResolvedModelMeta, data: any, options: { partial?: boolean } = {}) {
-	const decoded = applyFieldTypeTransforms(meta, cloneSafeData(data), 'read');
+	const info = { hasEntityKey: false };
+	const input = cloneSafeData(data, info);
+	const decoded = info.hasEntityKey || MAP_SIZE.call(meta.fieldTypes) > 0
+		? applyFieldTypeTransforms(meta, input, 'read')
+		: input;
 	assertPlainDataObject(decoded, `${meta.name} read data`);
 	if (options.partial) return decoded;
 	if (!meta.validator || meta.readValidation === 'off') return decoded;

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { MemoryStoreAdapter, Model, createActiveTs, defineModel } from '../src/index.js';
+import { ACTIVE_TS_ENTITY_KEY, MemoryStoreAdapter, Model, createActiveTs, defineModel } from '../src/index.js';
 
 type ReadValidationData = {
 	id: number;
@@ -49,6 +49,64 @@ defineModel<ReadValidationData & { nested: { label: string }; tags: string[] }>(
 	.validate(() => sharedReadOutput)
 	.readValidation('error')
 	.attach(SharedReadOutputRecord);
+
+test('plain reads take one snapshot per boundary and isolate nested aliases', (t) => {
+	class Record extends Model<ReadValidationData> {}
+	defineModel('plain_read_snapshot').attach(Record);
+	const context = createActiveTs({ stores: { default: new MemoryStoreAdapter() } });
+	const meta = context.meta(Record);
+	const nested = Object.freeze({ label: 'stored', omitted: undefined });
+	const row = Object.freeze({ id: 1, name: 'stored', items: Object.freeze([nested, nested]) });
+	const decode = t.mock.method(context, 'validateDecodedRead');
+	const clone = t.mock.method(globalThis, 'structuredClone');
+	const result = context.validateRead(meta, row);
+	assert.equal(clone.mock.callCount(), 2);
+	const intermediate = decode.mock.calls[0].arguments[1];
+	assert.notEqual(intermediate.items[0], nested);
+	assert.notEqual(result.items[0], intermediate.items[0]);
+	assert.equal(result.items[0], result.items[1]);
+	assert.deepEqual(result.items[0], { label: 'stored' });
+	result.items[0].label = 'edited';
+	assert.equal(intermediate.items[0].label, 'stored');
+	assert.equal(nested.label, 'stored');
+	assert.throws(() => context.validateRead(meta, { ...row, items: [undefined] }), /items\[0\]/);
+});
+
+test('decoded reads preserve and revalidate nested entity key metadata', () => {
+	class Record extends Model<ReadValidationData> {}
+	defineModel('read_snapshot_keys').attach(Record);
+	const context = createActiveTs({ stores: { default: new MemoryStoreAdapter() } });
+	const meta = context.meta(Record);
+	const withKey = (value: unknown) => ({
+		id: 1, name: 'stored', items: [Object.defineProperty({}, ACTIVE_TS_ENTITY_KEY, { value })]
+	});
+	const key = { path: ['Item', 1] };
+	const result = context.validateDecodedRead(meta, withKey(key));
+	const descriptor = Object.getOwnPropertyDescriptor(result.items[0], ACTIVE_TS_ENTITY_KEY);
+	assert.equal(descriptor?.enumerable, false);
+	assert.deepEqual(descriptor?.value, key);
+	assert.notEqual(descriptor?.value.path, key.path);
+
+	// The first structured clone turns a custom key into a plain object.
+	class CustomKey { id = 1n; }
+	assert.throws(() => context.validateDecodedRead(meta, withKey(new CustomKey())), /entity key metadata\.id/);
+});
+
+test('read codecs cannot retain aliases to the decoded validation input', (t) => {
+	class Record extends Model<{ id: number; profile: { label: string } }> {}
+	const profile = { label: 'decoded' };
+	defineModel('read_codec_snapshot')
+		.fieldCodec('profile', { name: 'profile', encode: (value) => JSON.stringify(value), decode: () => profile })
+		.attach(Record);
+	const context = createActiveTs({ stores: { default: new MemoryStoreAdapter() } });
+	const decode = t.mock.method(context, 'validateDecodedRead');
+	const result = context.validateRead(context.meta(Record), { id: 1, profile: 'stored' });
+	const intermediate = decode.mock.calls[0].arguments[1];
+	assert.notEqual(intermediate.profile, profile);
+	profile.label = 'changed';
+	assert.equal(intermediate.profile.label, 'decoded');
+	assert.equal(result.profile.label, 'decoded');
+});
 
 test('warn read validation handles invalid validator return shapes like thrown failures', async () => {
 	const store = new MemoryStoreAdapter();
