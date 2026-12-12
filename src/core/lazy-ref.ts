@@ -71,7 +71,12 @@ export class LazyRef<TModel = any> implements PromiseLike<TModel | TModel[] | nu
 
 	load(options: LazyLoadOptions = {}) {
 		const context = this.scopedContext('load relations');
-		this.refreshOwnerKey(context);
+		try {
+			this.refreshOwnerKey(context);
+		} catch (error) {
+			this.clear();
+			return Promise.reject(error);
+		}
 		if (options.full) {
 			if (!this.fullPromise || this.fullPromiseContext !== context) {
 				this.warnIfUnplanned();
@@ -274,7 +279,11 @@ export class LazyRef<TModel = any> implements PromiseLike<TModel | TModel[] | nu
 				targetItem.data,
 				`${targetMeta.name}.${this.relation.foreignKey}`
 			);
-			if (keys.targetJoinKey === ownerJoinKeys.targetJoinKey) list[list.length] = targetItem;
+			// An unscoped owner can only compare the logical foreign key.
+			// Keep all matching ancestors so ambiguous one-to-one reads still fail.
+			if ((canMatchTargetAncestorFields ? keys.targetJoinKey : keys.joinKey) === ownerJoinKeys.targetJoinKey) {
+				list[list.length] = targetItem;
+			}
 		}
 		if (limited) assertUnambiguousDatastoreRelationFallback(ownerMeta, targetMeta, this.relation, ownerJoinKeys, list);
 		if (this.relation.kind === 'one') return list[0] ?? null;
