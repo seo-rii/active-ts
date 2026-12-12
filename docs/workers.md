@@ -18,20 +18,20 @@ const store = await createDatastoreStoreAdapter({
 });
 ```
 
-The example SDK module is supplied by the application. The standard SDK and its
-gRPC transport are not made Workers-compatible merely by injecting them. The
-library peer contract remains Datastore `^10.0.0` and typia `^12.0.0`; Datastore 11
-and typia 11 are not claimed as supported by this fixture. A typia parser must be
-compiled with the matching transformer; runtime injection does not run it.
+The example SDK module is supplied by the application. The supported
+[Datastore client versions](adapters.md#store-adapters) apply to Node. Injecting
+a client does not establish Workers support for its gRPC transport. Compile
+[typia validators](concepts.md#validation) with the matching transformer before
+bundling your Worker.
 
 `pnpm pack:smoke` installs the actual package tarball without optional peers, checks
 its public ESM declarations, bundles a typed read/page/mutation consumer with
 esbuild, and executes it in workerd with `nodejs_compat`. The Workers fixture uses
 a deterministic SDK-shaped client and denies outbound network connections. It
 checks native key metadata, aggregation, transactions, Typed Views and provider
-error identity. A separate unit test uses Datastore 10.1.0's real key implementation
-with its network lookup replaced. These checks establish library portability and
-the injection boundary; they do not establish real Datastore RPC support in Workers.
+error identity. Separate Node tests exercise the key implementations in Datastore
+10.1.0 and 11.3.1 with network operations replaced. Real Datastore RPCs in Workers
+remain outside this test coverage.
 
 The package is ESM-only, targets Node 22+ with TypeScript 5.9/NodeNext declarations,
 and requires Node compatibility APIs in Workers. See the

@@ -59,10 +59,11 @@ pnpm pack --pack-destination ./artifacts
 pnpm add /path/to/active-ts/artifacts/active-ts-0.1.0.tgz
 ```
 
-The examples use typia for runtime validation:
+The examples use typia 15 with its native transform. For typia 12, see
+[the validator setup](docs/concepts.md#validation).
 
 ```sh
-pnpm add typia
+pnpm add typia@^15.4.1
 ```
 
 Install only the SDKs for the adapters your app uses:
@@ -112,7 +113,7 @@ class Rank extends Model<RankData> {}
 
 defineModel<AccountData>({ name: 'account', cache: { ttl: 86_400 }, search: 'memory' })
 	.id('id')
-	.validate(typia.misc.createAssertPrune<AccountData>())
+	.validate(typia.plain.createAssertPrune<AccountData>())
 	.readValidation('warn')
 	.index('handle', { unique: true })
 	.search('memory', ['handle', 'name'])
@@ -127,7 +128,7 @@ defineModel<AccountData>({ name: 'account', cache: { ttl: 86_400 }, search: 'mem
 
 defineModel<RankData>({ name: 'rank', cache: { ttl: 86_400 } })
 	.id('id')
-	.validate(typia.misc.createAssertPrune<RankData>())
+	.validate(typia.plain.createAssertPrune<RankData>())
 	.attach(Rank);
 
 const context = createActiveTs({
