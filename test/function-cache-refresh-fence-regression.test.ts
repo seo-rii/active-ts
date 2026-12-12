@@ -322,3 +322,32 @@ for (const singleFlight of [true, false]) {
 		assert.equal(cache.stats.sets, 1);
 	});
 }
+
+test('a delayed memory hit cannot evict a newer memory-only set', async () => {
+	const started = deferred();
+	const release = deferred();
+	const context = createActiveTs({
+		stores: { default: new MemoryStoreAdapter() },
+		plugins: [{
+			name: 'delay-memory-hit',
+			hooks: {
+				async afterCacheGet(payload) {
+					if (payload.result !== 'old') return;
+					started.resolve();
+					await release.promise;
+				}
+			}
+		}]
+	});
+	const cache = createFunctionCache({
+		prefix: 'set-during-memory-hit', context, cache: false, factory: () => 'computed'
+	});
+	await cache.set(1, 'old');
+	const pending = cache.get(1);
+	await started.promise;
+	await cache.set(1, 'new');
+	release.resolve();
+	await pending;
+	assert.equal(await cache.peek(1), 'new');
+	assert.equal(cache.stats.sets, 2);
+});
