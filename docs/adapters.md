@@ -1297,6 +1297,43 @@ const redisWithCodec = await createRedisValkeyCacheAdapter({
 });
 ```
 
+### Preserving signed zero
+
+The default JSON codec writes both `-0` and `+0` as `0`, including numbers
+inside arrays and objects. Memory entries preserve the sign. A function cache
+can therefore return `-0` on its first computation and `+0` on a Redis hit,
+even though its default input keys distinguish the two numbers.
+
+For a cache that holds only finite numbers, a custom codec can emit the JSON
+number literal `-0` explicitly. Give it a dedicated prefix so existing entries
+and writers using other formats stay separate.
+
+```ts doc-test=typecheck
+import type { CacheCodec } from 'active-ts';
+import { createRedisValkeyCacheAdapter } from 'active-ts/adapters/cache/redis-valkey';
+
+function finiteNumber(value: unknown): number {
+	if (typeof value !== 'number' || !Number.isFinite(value)) throw new TypeError('Expected a finite number');
+	return value;
+}
+
+const numbers: CacheCodec<string | Buffer> = {
+	name: 'signed-number-v1',
+	encode: value => Object.is(value, -0) ? '-0' : String(finiteNumber(value)),
+	decode: payload => finiteNumber(JSON.parse(String(payload)))
+};
+
+const cache = await createRedisValkeyCacheAdapter({
+	url: process.env.REDIS_URL,
+	prefix: 'measurements:v1',
+	codec: numbers
+});
+await cache.setMany([['offset', -0]]);
+const [offset] = await cache.getMany(['offset']);
+console.log(Object.is(offset, -0)); // true
+await cache.close?.();
+```
+
 ## Search Adapters
 
 | Adapter | Package import | Peer dependency | Notes |
