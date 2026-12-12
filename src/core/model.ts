@@ -1055,7 +1055,7 @@ async function prepareModelCreate<TModel extends Model>(
 		meta,
 		store: contextInternalStore(context, meta.store),
 		id,
-		data: clean,
+		data: item.data,
 		committedData,
 		encodedData,
 		writeOptions,
