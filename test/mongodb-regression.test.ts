@@ -1106,7 +1106,7 @@ test('MongoDB adapter direct array paths ignore patched Array transforms', async
 	assert.deepEqual(pipelineAggregateResult, { total: 10 });
 	assert.deepEqual((aggregatePipeline as any[])[1].$group.total, { $sum: '$score' });
 	assert.deepEqual((schemaPlan as any).changes, []);
-	assert.deepEqual(createIndexSpec, { handle: 1 });
+	assert.equal(createIndexSpec, undefined);
 	assert.deepEqual(findFilter, {});
 });
 
@@ -1812,8 +1812,40 @@ test('MongoDB schema planning rejects same-name collection views', async () => {
 	assert.equal(indexesCalls, 0);
 });
 
+test('MongoDB schema apply skips matching collections and indexes, including after a creation race', async () => {
+	let existing: unknown[] = [{ name: meta.name }];
+	let competing = { name: meta.name, type: 'collection' };
+	const writes: string[] = [];
+	const db = {
+		listCollections: () => ({ toArray: async () => existing }),
+		async createCollection() {
+			writes.push('collection');
+			existing = [competing];
+			throw Object.assign(new Error('already exists'), { code: 48 });
+		},
+		collection: () => ({
+			indexes: async () => [{ name: 'handle_idx', key: { handle: 1 } }],
+			async createIndex(_keys: unknown, options: { name: string }) { writes.push(options.name); }
+		})
+	};
+	const adapter = await createMongoStoreAdapter({ dbName: 'test', client: { db: () => db } });
+	const apply = () => adapter.schema!.apply([meta], { mode: 'safe' });
+	assert.deepEqual((await apply()).changes, []);
+	assert.deepEqual(writes, []);
+	await adapter.schema!.apply([{ ...meta, indexes: [...meta.indexes, { name: 'score_idx', fields: ['score'] }] }], { mode: 'safe' });
+	assert.deepEqual(writes, ['score_idx']);
+	existing = [];
+	await apply();
+	assert.deepEqual(writes, ['score_idx', 'collection']);
+	existing = [];
+	competing = { name: meta.name, type: 'view' };
+	await assert.rejects(apply(), /expected collection/);
+	assert.deepEqual(writes, ['score_idx', 'collection', 'collection']);
+});
+
 test('MongoDB schema apply only ignores namespace-exists collection errors', async () => {
 	let createError: unknown = Object.assign(new Error('already exists'), { code: 48 });
+	let raced = false;
 	let createIndexCalls = 0;
 	const adapter = await createMongoStoreAdapter({
 		dbName: 'test',
@@ -1826,10 +1858,15 @@ test('MongoDB schema apply only ignores namespace-exists collection errors', asy
 					}
 				}),
 				createCollection: async () => {
+					raced = true;
 					if (createError) throw createError;
 				},
 				listCollections: () => ({
-					toArray: async () => [],
+					toArray: async () => {
+						const rows = raced ? [{ name: meta.name }] : [];
+						raced = false;
+						return rows;
+					},
 					map: () => ({
 						toArray: async () => []
 					})
@@ -1843,6 +1880,7 @@ test('MongoDB schema apply only ignores namespace-exists collection errors', asy
 
 	createError = new Error('permission denied');
 	await assert.rejects(() => adapter.schema!.apply([meta], { mode: 'safe' }), /permission denied/);
+	raced = false;
 
 	createError = Object.assign(new Error('named namespace exists'), { codeName: 'NamespaceExists' });
 	await adapter.schema!.apply([meta], { mode: 'safe' });
