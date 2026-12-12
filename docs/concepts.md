@@ -465,13 +465,21 @@ runs. `afterValidate` observes the pruned value that will be written.
 
 ## Validation
 
-Write validation is configured with any function shaped like
-`(input: unknown) => TData`. typia's `createAssertPrune<T>()` works well:
+Write validation accepts any function shaped like `(input: unknown) => TData`.
+If you use typia, compile the validator with the transform for your installed
+version. The supported ranges are `^12.0.0 || ^15.4.1`.
+
+- With typia 15, configure the `typia/lib/transform` plugin for `ttsc` and use
+  `typia.plain.createAssertPrune<T>()`.
+- With typia 12, use its TypeScript transformer and
+  `typia.misc.createAssertPrune<T>()`.
+
+Both factories produce a validator that checks the input and prunes extra fields.
 
 ```ts doc-test=fragment
 defineModel<AccountData>({ name: 'account' })
 	.id('id')
-	.validate(typia.misc.createAssertPrune<AccountData>())
+	.validate(typia.plain.createAssertPrune<AccountData>())
 	.readValidation('warn')
 	.attach(Account);
 ```

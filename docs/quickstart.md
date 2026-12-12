@@ -13,7 +13,7 @@ pnpm install --frozen-lockfile
 pnpm pack --pack-destination ./artifacts
 
 # Run this in the consumer project, using the tarball path printed above.
-pnpm add /path/to/active-ts/artifacts/active-ts-0.1.0.tgz typia
+pnpm add /path/to/active-ts/artifacts/active-ts-0.1.0.tgz typia@^15.4.1
 ```
 
 For production adapters, install the matching SDKs:
@@ -28,6 +28,9 @@ active-ts is ESM-only and requires Node.js 22 or newer. CommonJS `require()` is
 not supported.
 
 ## Define Models
+
+These examples use typia 15. Compile them with the native transform.
+For the typia 12 equivalent, see [Validation](concepts.md#validation).
 
 ```ts doc-test=typecheck
 import typia from 'typia';
@@ -51,7 +54,7 @@ class Rank extends Model<RankData> {}
 
 defineModel<AccountData>({ name: 'account', cache: { ttl: 86_400 }, search: 'memory' })
 	.id('id')
-	.validate(typia.misc.createAssertPrune<AccountData>())
+	.validate(typia.plain.createAssertPrune<AccountData>())
 	.readValidation('warn')
 	.index('handle', { unique: true })
 	.search('memory', ['handle', 'name'])
@@ -66,7 +69,7 @@ defineModel<AccountData>({ name: 'account', cache: { ttl: 86_400 }, search: 'mem
 
 defineModel<RankData>({ name: 'rank', cache: { ttl: 86_400 } })
 	.id('id')
-	.validate(typia.misc.createAssertPrune<RankData>())
+	.validate(typia.plain.createAssertPrune<RankData>())
 	.attach(Rank);
 ```
 

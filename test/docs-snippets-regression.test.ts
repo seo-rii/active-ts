@@ -1,7 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
 import path from 'node:path';
 import ts from 'typescript';
 
@@ -88,13 +87,11 @@ function readDocumentationSnippets() {
 
 function typecheckDocumentationSnippets(snippets: DocSnippet[]) {
 	const rootDir = process.cwd();
-	const tempDir = mkdtempSync(path.join(tmpdir(), 'active-ts-doc-snippets-'));
+	// Resolve optional peers through their real NodeNext package exports.
+	const tempDir = mkdtempSync(path.join(rootDir, 'build', 'active-ts-doc-snippets-'));
 	try {
 		writeFileSync(path.join(tempDir, 'package.json'), JSON.stringify({ type: 'module' }), 'utf8');
-		const rootNames = [
-			writeTypiaShim(tempDir),
-			...snippets.map((snippet, index) => writeSnippet(tempDir, snippet, index))
-		];
+		const rootNames = snippets.map((snippet, index) => writeSnippet(tempDir, snippet, index));
 		const options: ts.CompilerOptions = {
 			target: ts.ScriptTarget.ES2023,
 			module: ts.ModuleKind.NodeNext,
@@ -115,24 +112,6 @@ function typecheckDocumentationSnippets(snippets: DocSnippet[]) {
 	} finally {
 		rmSync(tempDir, { recursive: true, force: true });
 	}
-}
-
-function writeTypiaShim(tempDir: string) {
-	const file = path.join(tempDir, 'typia-shim.d.ts');
-	writeFileSync(
-		file,
-		`declare module 'typia' {
-	const typia: {
-		misc: {
-			createAssertPrune<T>(): (input: unknown) => T;
-		};
-	};
-	export default typia;
-}
-`,
-		'utf8'
-	);
-	return file;
 }
 
 function writeSnippet(tempDir: string, snippet: DocSnippet, index: number) {

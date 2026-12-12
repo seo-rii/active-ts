@@ -137,7 +137,7 @@ Supported peer ranges:
 - `pg`: `^8.0.0`
 - `mongodb`: `^7.0.0`
 - `@google-cloud/firestore`: `^8.0.0`
-- `@google-cloud/datastore`: `^10.0.0`
+- `@google-cloud/datastore`: `^10.0.0 || ^11.3.1`
 
 Example:
 
@@ -1254,7 +1254,7 @@ on other connections.
 | Memory | `active-ts/adapters/cache/memory` | none | test-only cache with snapshots and stats |
 | Redis/Valkey | `active-ts/adapters/cache/redis-valkey` | `redis` | batch `mGet`, JSON payloads, TTL support, optional cache codec |
 
-Supported peer range: `redis` `^5.0.0`.
+Supported client versions are `redis` `^5.0.0 || ^6.3.1`.
 
 Example:
 

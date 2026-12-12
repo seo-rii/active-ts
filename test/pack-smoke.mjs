@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { lstat, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { copyFile, lstat, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -1404,6 +1404,17 @@ export const models = [PackedCliRecord];
 	assert.equal(diff.stderr, '');
 
 await runWorkersStaticSmoke(installDir);
+
+// Keep the no-peer and Workers probes above independent of the optional SDKs.
+await exec('npm', [
+	'install', '--ignore-scripts', '--strict-peer-deps', '--save-exact',
+	'@google-cloud/datastore@11.3.1', 'redis@6.3.1', 'typia@15.4.1'
+], { cwd: installDir });
+await copyFile(new URL('./modern-peers.mts', import.meta.url), path.join(installDir, 'modern-peers.mts'));
+await exec(path.join(installDir, 'node_modules', '.bin', 'tsc'), [
+	'--strict', '--target', 'ES2023', '--module', 'NodeNext', '--types', 'node', 'modern-peers.mts'
+], { cwd: installDir });
+await exec('node', ['modern-peers.mjs'], { cwd: installDir });
 
 assert.ok(packageJson.files.includes('build/src'));
 assert.ok(packageJson.files.includes('src'));
