@@ -186,10 +186,12 @@ export abstract class Model<TData extends Record<string, any> = Record<string, a
 		if (source !== undefined && typeof source !== 'function') {
 			throw new ActiveTsConfigurationError('Model source marker must be a model constructor.');
 		}
-		const Base = (source ?? this) as any;
+		// A subclass inherits the source marker but supplies its own methods.
+		// Unwrap only the binding we created directly on this constructor.
+		const Base = (source && Object.hasOwn(this, SOURCE_MODEL) ? Object.getPrototypeOf(this) : this) as any;
 		class BoundModel extends Base {
 			static [BOUND_CONTEXT] = context;
-			static [SOURCE_MODEL] = Base;
+			static [SOURCE_MODEL] = source ?? Base;
 
 			constructor(data: any, explicitContext?: ActiveContext, options: ModelConstructorOptions = {}) {
 				super(data, explicitContext ?? context, options);

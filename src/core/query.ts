@@ -1178,6 +1178,13 @@ function withDatastoreReadConsistency(
 	};
 }
 
+function scalarAggregateValue(result: AggregateResult, alias: string) {
+	if (!Object.hasOwn(result, alias)) {
+		throw new ActiveTsValidationError(`A hook removed the requested aggregate alias "${alias}".`);
+	}
+	return result[alias];
+}
+
 export class QueryBuilder<TModel extends { data: any }, TData extends Record<string, any> = TModel['data']> {
 	private readonly plan: QueryPlan<TData> = {
 		where: [],
@@ -1263,13 +1270,15 @@ export class QueryBuilder<TModel extends { data: any }, TData extends Record<str
 			'whereAny branches'
 		);
 		if (!flattened.length) throw new ActiveTsValidationError('whereAny() requires at least one branch.');
+		const pending: QueryPlan<TData>['or'] = [];
 		for (let index = 0; index < flattened.length; index++) {
 			const where = normalizeWhere(flattened[index]);
 			if (!where.length) {
 				throw new ActiveTsValidationError(`whereAny branches[${index}] requires at least one where condition.`);
 			}
-			this.plan.or.push({ where, or: [], sort: [], include: [] });
+			pending[index] = { where, or: [], sort: [], include: [] };
 		}
+		for (let index = 0; index < pending.length; index++) this.plan.or.push(pending[index]);
 		return this;
 	}
 
@@ -1509,7 +1518,7 @@ export class QueryBuilder<TModel extends { data: any }, TData extends Record<str
 			() => this.activeContext('run aggregate queries'),
 			async () => {
 				const result = await this.aggregate({ count: 'count' });
-				return Number(result.count ?? 0);
+				return Number(scalarAggregateValue(result, 'count'));
 			}
 		);
 	}
@@ -1519,7 +1528,7 @@ export class QueryBuilder<TModel extends { data: any }, TData extends Record<str
 			() => this.activeContext('run aggregate queries'),
 			async () => {
 				const result = await this.aggregate({ sum: { op: 'sum', field } } as any);
-				return Number(result.sum ?? 0);
+				return Number(scalarAggregateValue(result, 'sum'));
 			}
 		);
 	}
@@ -1529,7 +1538,7 @@ export class QueryBuilder<TModel extends { data: any }, TData extends Record<str
 			() => this.activeContext('run aggregate queries'),
 			async () => {
 				const result = await this.aggregate({ avg: { op: 'avg', field } } as any);
-				return result.avg as number | null;
+				return scalarAggregateValue(result, 'avg') as number | null;
 			}
 		);
 	}
@@ -1541,7 +1550,7 @@ export class QueryBuilder<TModel extends { data: any }, TData extends Record<str
 			() => this.activeContext('run aggregate queries'),
 			async () => {
 				const result = await this.aggregate({ min: { op: 'min', field } } as any);
-				return result.min as TField extends keyof TData ? TData[TField] | null : unknown;
+				return scalarAggregateValue(result, 'min') as TField extends keyof TData ? TData[TField] | null : unknown;
 			}
 		);
 	}
@@ -1553,7 +1562,7 @@ export class QueryBuilder<TModel extends { data: any }, TData extends Record<str
 			() => this.activeContext('run aggregate queries'),
 			async () => {
 				const result = await this.aggregate({ max: { op: 'max', field } } as any);
-				return result.max as TField extends keyof TData ? TData[TField] | null : unknown;
+				return scalarAggregateValue(result, 'max') as TField extends keyof TData ? TData[TField] | null : unknown;
 			}
 		);
 	}
@@ -1617,7 +1626,7 @@ export class QueryBuilder<TModel extends { data: any }, TData extends Record<str
 		meta: ResolvedModelMeta,
 		context: ActiveContext
 	): Promise<QueryResult<TModel>> {
-		const baseWhere = initialPlan.or.length ? this.compileBaseConstraints() : [];
+		const baseWhere = initialPlan.or.length ? this.compileBaseConstraints() : cloneWhereEntries(this.constraints);
 		const protectedMeta = clonePlanMeta(initialPlan.meta);
 		const before = await context.runHooks('beforeQuery', {
 			model: meta,
@@ -1717,7 +1726,7 @@ export class QueryBuilder<TModel extends { data: any }, TData extends Record<str
 		const context = this.activeContext('run aggregate queries');
 		const meta = context.meta(this.model);
 		const queryPlan = this.compilePlan(meta.idField);
-		const baseWhere = queryPlan.or.length ? this.compileBaseConstraints() : [];
+		const baseWhere = queryPlan.or.length ? this.compileBaseConstraints() : cloneWhereEntries(this.constraints);
 		const protectedMeta = clonePlanMeta(queryPlan.meta);
 		const plan: AggregatePlan<TData> = {
 			where: queryPlan.where,
@@ -1866,8 +1875,8 @@ export class QueryBuilder<TModel extends { data: any }, TData extends Record<str
 	private reapplyBaseConstraints<TPlan extends QueryPlan<TData> | AggregatePlan<TData>>(
 		plan: TPlan, baseWhere: QueryPlan<TData>['where']
 	): TPlan {
-		if (!plan.or.length) return plan;
 		if (!baseWhere.length) return plan;
+		if (!plan.or.length) return { ...plan, where: mergeWhereConstraints(baseWhere, plan.where) };
 		const or: TPlan['or'] = [] as TPlan['or'];
 		for (let index = 0; index < plan.or.length; index++) {
 			or[index] = constrainOrBranch(plan.or[index], baseWhere);
