@@ -15,6 +15,7 @@ import { snapshotSearchAdapterModel } from '../../core/adapter-model.js';
 import {
 	assertSafeSearchQuery,
 	markProjectingSearchAdapter,
+	markSearchDocumentIdentity,
 	normalizeSearchAdapterOptions,
 	normalizeSearchWriteOptions,
 	projectSearchDocument,
@@ -438,7 +439,14 @@ function elasticsearchSearchHit(hit: any, model: ResolvedModelMeta, adapterKind:
 	const logicalId = row[model.idField];
 	assertSafeEntityId(logicalId, `Elasticsearch hit ${model.idField}`);
 	const document = projectSearchDocument(model, adapterKind, logicalId, row);
-	if (model.datastore?.ancestor || model.datastoreSearchScope !== undefined) {
+	if (model.datastore?.ancestor) {
+		// A shared index can contain valid hits from other namespaces. Let
+		// the context prune them using the original physical document id.
+		const identity = ownOptionValue(hit, '_id');
+		if (typeof identity !== 'string') throw new ActiveTsValidationError('Elasticsearch Datastore hit requires an _id.');
+		return markSearchDocumentIdentity(document, identity);
+	}
+	if (model.datastoreSearchScope !== undefined) {
 		if (ownOptionValue(hit, '_id') !== searchHitDocumentIdentity(document)) {
 			throw new ActiveTsValidationError('Elasticsearch hit _id does not match its Datastore document identity.');
 		}

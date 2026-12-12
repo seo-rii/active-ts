@@ -16,6 +16,7 @@ import { snapshotSearchAdapterModel } from '../../core/adapter-model.js';
 import {
 	assertSafeSearchQuery,
 	markProjectingSearchAdapter,
+	markSearchDocumentIdentity,
 	normalizeSearchAdapterOptions,
 	normalizeSearchWriteOptions,
 	projectSearchDocument,
@@ -423,7 +424,15 @@ function stripAlgoliaHit(hit: any, model: ResolvedModelMeta) {
 	const logicalId = clean[model.idField];
 	assertSafeEntityId(logicalId, `Algolia hit ${model.idField}`);
 	const document = projectSearchDocument(model, 'algolia', logicalId, clean);
-	if (model.datastore?.ancestor || model.datastoreSearchScope !== undefined) {
+	if (model.datastore?.ancestor) {
+		// Keep the backend identity for the context's namespace pruning pass.
+		const prefix = `${model.name}:`;
+		if (typeof objectID !== 'string' || !objectID.startsWith(prefix)) {
+			throw new ActiveTsValidationError('Algolia hit objectID does not match its Datastore model.');
+		}
+		return markSearchDocumentIdentity(document, objectID.slice(prefix.length));
+	}
+	if (model.datastoreSearchScope !== undefined) {
 		// The physical id is a digest, even for a scoped root with no ancestor.
 		if (objectID !== `${model.name}:${searchHitDocumentIdentity(document)}`) {
 			throw new ActiveTsValidationError('Algolia hit objectID does not match its Datastore document identity.');

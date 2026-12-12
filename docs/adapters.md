@@ -1333,8 +1333,9 @@ canonical backend `objectID`/`_id` to agree with that logical id, including its
 string/number type. Missing, malformed, or conflicting identities reject the
 response. For Datastore ancestor models and root models with a physical
 Datastore search scope, the backend key contains a digest. The hit must
-include its logical id. The adapter verifies the digest against that id,
-the store scope and any declared ancestor fields before returning the hit.
+include its logical id. For scoped roots the adapter verifies the digest
+against that id and the store scope. For ancestor models it retains the
+backend key so the context can filter hits from other namespaces.
 
 Algolia continuation cursors are opaque, versioned tokens bound to the physical
 index, logical ID field, query text, native filters, projection, and requested
