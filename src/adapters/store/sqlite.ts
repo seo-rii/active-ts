@@ -29,7 +29,7 @@ export type SqliteStoreAdapter = StoreAdapter & { close(): Promise<void> };
 
 type ConnectionState = {
 	tail: Promise<void>;
-	scope: AsyncLocalStorage<object>;
+	scope: AsyncLocalStorage<{ active: boolean }>;
 	cacheScope: string;
 	unavailable?: string;
 };
@@ -255,7 +255,7 @@ export async function createSqliteStoreAdapter(input: SqliteStoreOptions = {}): 
 	};
 	const enqueue = <T>(run: () => T | Promise<T>): Promise<T> => {
 		if (closed) return Promise.reject(new ActiveTsConfigurationError('SQLite adapter is closed.'));
-		if (connection.scope.getStore()) {
+		if (connection.scope.getStore()?.active) {
 			return Promise.reject(new ActiveTsConfigurationError('Use the scoped SQLite transaction adapter inside its callback, not a root adapter sharing its connection.'));
 		}
 		const execution = connection.tail.then(async () => {
@@ -534,10 +534,13 @@ export async function createSqliteStoreAdapter(input: SqliteStoreOptions = {}): 
 		if ((normalized.isolation !== undefined && normalized.isolation !== 'serializable') || normalized.timeoutMs !== undefined || normalized.native !== undefined) {
 			throw new ActiveTsConfigurationError('SQLite transactions support only serializable isolation and readOnly; timeoutMs/native are unsupported.');
 		}
-		return enqueue(() => connection.scope.run({}, async () => {
+		// Descendant tasks inherit the same async context even after commit or rollback.
+		const scope = { active: false };
+		return enqueue(() => connection.scope.run(scope, async () => {
 			// Read-only work needs a snapshot, not a reserved writer lock. Keep
 			// BEGIN IMMEDIATE for writable transactions to avoid upgrade races.
 			exec(normalized.readOnly === true ? 'BEGIN' : 'BEGIN IMMEDIATE');
+			scope.active = true;
 			let ended: string | undefined;
 			let sequence = 0;
 			let savepointFailure: unknown;
@@ -570,11 +573,14 @@ export async function createSqliteStoreAdapter(input: SqliteStoreOptions = {}): 
 				ended = 'callback failure';
 				try { await guard.waitForPendingOperations(); } catch { /* Preserve the original callback failure. */ }
 				return rollback(error, fn);
-			} finally { ended = 'transaction completion'; }
+			} finally {
+				ended = 'transaction completion';
+				scope.active = false;
+			}
 		}));
 	};
 	adapter.close = () => {
-		if (connection.scope.getStore()) return Promise.reject(new ActiveTsConfigurationError('Cannot close SQLite from inside its transaction callback.'));
+		if (connection.scope.getStore()?.active) return Promise.reject(new ActiveTsConfigurationError('Cannot close SQLite from inside its transaction callback.'));
 		if (closePromise) return closePromise;
 		closed = true;
 		closePromise = connection.tail.then(() => {
