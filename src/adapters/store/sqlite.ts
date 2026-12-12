@@ -77,8 +77,10 @@ function table(model: ResolvedModelMeta) {
 	if (/^sqlite_/i.test(name)) throw new ActiveTsConfigurationError('SQLite table names cannot start with sqlite_.');
 	return quote(name);
 }
-function tableDefinition(model: ResolvedModelMeta) {
-	return `CREATE TABLE ${table(model)} (id TEXT PRIMARY KEY NOT NULL, data TEXT NOT NULL CHECK(json_valid(data))) STRICT`;
+// SQLite drops schema qualifiers from main.sqlite_schema.sql. Qualify the
+// object being created in DDL, but compare the stored unqualified form.
+function tableDefinition(model: ResolvedModelMeta, schema: '' | 'main.' = '') {
+	return `CREATE TABLE ${schema}${table(model)} (id TEXT PRIMARY KEY NOT NULL, data TEXT NOT NULL CHECK(json_valid(data))) STRICT`;
 }
 
 // Use SQL literals only after escaping; values never enter SQL source text.
@@ -168,7 +170,7 @@ function whereSql(plan: Pick<QueryPlan, 'where' | 'or'>, params: SQLInputValue[]
 	return alternatives.length ? alternatives.join(' or ') : '1';
 }
 
-function indexDefinitions(model: ResolvedModelMeta, index: ResolvedModelMeta['indexes'][number]) {
+function indexDefinitions(model: ResolvedModelMeta, index: ResolvedModelMeta['indexes'][number], schema: '' | 'main.' = '') {
 	const hash = createHash('sha256').update(JSON_STRINGIFY([model.name, index.name])).digest('hex').slice(0, 32);
 	const legacyKeys: string[] = [];
 	const lookupKeys: string[] = [];
@@ -183,11 +185,11 @@ function indexDefinitions(model: ResolvedModelMeta, index: ResolvedModelMeta['in
 	const legacyName = `active_ts_${hash}`;
 	const definitions = [{
 		name: legacyName,
-		sql: `CREATE ${index.unique ? 'UNIQUE ' : ''}INDEX ${quote(legacyName)} ON ${table(model)} (${legacyKeys.join(', ')})`,
+		sql: `CREATE ${index.unique ? 'UNIQUE ' : ''}INDEX ${schema}${quote(legacyName)} ON ${table(model)} (${legacyKeys.join(', ')})`,
 		required: index.unique === true
 	}];
 	const name = `active_ts_lookup_v1_${hash}`;
-	definitions.push({ name, sql: `CREATE INDEX ${quote(name)} ON ${table(model)} (${lookupKeys.join(', ')})`, required: true });
+	definitions.push({ name, sql: `CREATE INDEX ${schema}${quote(name)} ON ${table(model)} (${lookupKeys.join(', ')})`, required: true });
 	return definitions;
 }
 
@@ -289,10 +291,10 @@ export async function createSqliteStoreAdapter(input: SqliteStoreOptions = {}): 
 			const normalizedName = model.name.toLowerCase();
 			if (names.has(normalizedName)) throw new ActiveTsConfigurationError('SQLite schema contains duplicate case-insensitive table names.');
 			names.add(normalizedName);
-			const existing = get('select type, name, sql from sqlite_schema where name = ? collate nocase', [model.name]);
+			const existing = get('select type, name, sql from main.sqlite_schema where name = ? collate nocase', [model.name]);
 			if (existing === undefined) changes.push({ type: 'create-collection', target: model.name });
 			else {
-				const columns = all(`PRAGMA table_info(${table(model)})`);
+				const columns = all(`PRAGMA main.table_info(${table(model)})`);
 				if (existing.type !== 'table' || existing.name !== model.name || existing.sql !== tableDefinition(model) || columns.length !== 2 ||
 					columns[0].name !== 'id' || columns[0].type !== 'TEXT' || columns[0].pk !== 1 || columns[0].notnull !== 1 ||
 					columns[1].name !== 'data' || columns[1].type !== 'TEXT' || columns[1].notnull !== 1 || columns[1].pk !== 0) {
@@ -302,7 +304,7 @@ export async function createSqliteStoreAdapter(input: SqliteStoreOptions = {}): 
 			for (const index of model.indexes) {
 				let missing = false;
 				for (const physical of indexDefinitions(model, index)) {
-					const found = get('select type, tbl_name, sql from sqlite_schema where name = ? collate nocase', [physical.name]);
+					const found = get('select type, tbl_name, sql from main.sqlite_schema where name = ? collate nocase', [physical.name]);
 					if (found === undefined) { if (physical.required) missing = true; }
 					else if (found.type !== 'index' || found.tbl_name !== model.name || found.sql !== physical.sql) {
 						throw new ActiveTsConfigurationError(`SQLite existing index "${physical.name}" has an incompatible owner or definition.`);
@@ -340,14 +342,14 @@ export async function createSqliteStoreAdapter(input: SqliteStoreOptions = {}): 
 				model = snapshotAdapterModel(model, 'SQLite model metadata');
 				assertSafeEntityId(id, 'SQLite store id');
 				rejectUnsupportedStoreReadOptions(readOptions, 'SQLite get options');
-				const sql = `select id, data from ${table(model)} where id = ?`;
+				const sql = `select id, data from main.${table(model)} where id = ?`;
 				return execute(() => rowData(get(sql, [entityIdKey(id)]), model));
 			},
 			async getMany(model, ids, readOptions) {
 				model = snapshotAdapterModel(model, 'SQLite model metadata');
 				ids = assertSafeEntityIdArray(ids, 'SQLite getMany ids');
 				rejectUnsupportedStoreReadOptions(readOptions, 'SQLite getMany options');
-				const sql = `select id, data from ${table(model)} where id = ?`;
+				const sql = `select id, data from main.${table(model)} where id = ?`;
 				return execute(() => {
 					const statement = prepare(sql);
 					return ids.map((id) => rowData(statement.get(entityIdKey(id)), model));
@@ -368,7 +370,7 @@ export async function createSqliteStoreAdapter(input: SqliteStoreOptions = {}): 
 				}).join(', ');
 				for (const field of plan.select ?? []) fieldSql(field);
 				const limit = limitWithLookahead(plan.limit, 'SQLite limit');
-				const sql = `select id, data from ${table(model)} where ${where} order by ${order} limit ? offset ?`;
+				const sql = `select id, data from main.${table(model)} where ${where} order by ${order} limit ? offset ?`;
 				params.push(limit ?? -1, plan.offset ?? 0);
 				return execute(() => {
 					const { rows, more } = trimLookaheadRows(all(sql, params).map((row) => rowData(row, model)), plan.limit, 'SQLite limit');
@@ -449,7 +451,7 @@ export async function createSqliteStoreAdapter(input: SqliteStoreOptions = {}): 
 				assertSafeEntityId(id, 'SQLite store id');
 				rejectUnsupportedStoreWriteOptions(writeOptions, 'SQLite create options');
 				const clean = cleanData(model, id, data);
-				const sql = `insert into ${table(model)} (id, data) values (?, ?)`;
+				const sql = `insert into main.${table(model)} (id, data) values (?, ?)`;
 				await execute(() => { run(sql, [entityIdKey(id), clean]); });
 			},
 			async update(model, id, data, writeOptions) {
@@ -459,12 +461,12 @@ export async function createSqliteStoreAdapter(input: SqliteStoreOptions = {}): 
 				const clean = cleanData(model, id, data);
 				const expected = normalized.expectedVersion;
 				const version = fieldSql('version');
-				const sql = `update ${table(model)} set data = ? where id = ?${expected === undefined ? '' : ` and ${version.type} in ('integer', 'real') and ${version.value} = ?`}`;
+				const sql = `update main.${table(model)} set data = ? where id = ?${expected === undefined ? '' : ` and ${version.type} in ('integer', 'real') and ${version.value} = ?`}`;
 				await execute(() => {
 					const params: SQLInputValue[] = [clean, entityIdKey(id)];
 					if (expected !== undefined) params.push(expected);
 					if (run(sql, params).changes === 0) {
-						if (get(`select id from ${table(model)} where id = ?`, [entityIdKey(id)]) === undefined) {
+						if (get(`select id from main.${table(model)} where id = ?`, [entityIdKey(id)]) === undefined) {
 							throw new ActiveTsNotFoundError(`Cannot update ${model.name}:${String(id)} because it does not exist.`);
 						}
 						throw new ActiveTsConflictError(`Optimistic lock failed for ${model.name}:${String(id)}.`);
@@ -477,12 +479,12 @@ export async function createSqliteStoreAdapter(input: SqliteStoreOptions = {}): 
 				const normalized = rejectUnsupportedStoreWriteMetadata(normalizeStoreWriteOptions(writeOptions, 'SQLite delete options'), 'SQLite delete options');
 				const expected = normalized.expectedVersion;
 				const version = fieldSql('version');
-				const sql = `delete from ${table(model)} where id = ?${expected === undefined ? '' : ` and ${version.type} in ('integer', 'real') and ${version.value} = ?`}`;
+				const sql = `delete from main.${table(model)} where id = ?${expected === undefined ? '' : ` and ${version.type} in ('integer', 'real') and ${version.value} = ?`}`;
 				await execute(() => {
 					const params: SQLInputValue[] = [entityIdKey(id)];
 					if (expected !== undefined) params.push(expected);
 					if (run(sql, params).changes === 0 && expected !== undefined) {
-						if (get(`select id from ${table(model)} where id = ?`, [entityIdKey(id)]) === undefined) {
+						if (get(`select id from main.${table(model)} where id = ?`, [entityIdKey(id)]) === undefined) {
 							throw new ActiveTsNotFoundError(`Cannot delete ${model.name}:${String(id)} because it does not exist.`);
 						}
 						throw new ActiveTsConflictError(`Optimistic lock failed for ${model.name}:${String(id)}.`);
@@ -508,17 +510,17 @@ export async function createSqliteStoreAdapter(input: SqliteStoreOptions = {}): 
 					const plan = planSchema(models);
 					for (const change of plan.changes) {
 						const model = models.find((candidate) => candidate.name === change.target)!;
-						if (change.type === 'create-collection') exec(tableDefinition(model));
+						if (change.type === 'create-collection') exec(tableDefinition(model, 'main.'));
 						else if (change.type === 'create-index') {
 							const index = model.indexes.find((index) => index.name === change.name)!;
 							if (index.unique) {
 								const invalid = index.fields.map((field) => `${fieldSql(field).type} in ('object', 'array')`).join(' or ');
-								if (get(`select 1 from ${table(model)} where ${invalid} limit 1`)) {
+								if (get(`select 1 from main.${table(model)} where ${invalid} limit 1`)) {
 									throw new ActiveTsValidationError('SQLite unique indexes require scalar field values.');
 								}
 							}
-							for (const physical of indexDefinitions(model, index)) {
-								if (physical.required && !get('select 1 from sqlite_schema where name = ? collate nocase', [physical.name])) exec(physical.sql);
+							for (const physical of indexDefinitions(model, index, 'main.')) {
+								if (physical.required && !get('select 1 from main.sqlite_schema where name = ? collate nocase', [physical.name])) exec(physical.sql);
 							}
 						}
 					}

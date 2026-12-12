@@ -323,7 +323,10 @@ test('Datastore in-process cursors page ancestor queries and rows that share an 
 			const { rows, pages } = await collectPages(datastore, childMeta, base, limit, 12);
 			assert.deepEqual(rows, kindWide, `limit=${limit}`);
 			assert.equal(new Set(rows.map((row: any) => `${row.parentId}:${row.id}`)).size, 12);
-			if (limit === 2) assert.deepEqual(pages.slice(0, 3).map((page) => decodeEnvelope(page.cursor!).seen), [2, 1, 3]);
+			const envelope = decodeEnvelope(pages[0].cursor!);
+			assert.equal(envelope.v, 2);
+			assert.match(envelope.ancestor as string, /^[A-Za-z0-9_-]{43}$/);
+			assert.equal(envelope.seen, undefined);
 		}
 
 		// A cursor is bound to the ancestor scope it was issued for.
@@ -333,6 +336,38 @@ test('Datastore in-process cursors page ancestor queries and rows that share an 
 		await assert.rejects(() => datastore.query(childMeta, { ...base, limit: 1, meta: ancestor(10), cursor: scopedPage.cursor }), invalidCursor);
 		await assert.rejects(() => datastore.query(childMeta, { ...base, limit: 1, cursor: scopedPage.cursor }), invalidCursor);
 		await assert.rejects(() => datastore.query(childMeta, { ...scoped, limit: 1, cursor: kindPage.cursor }), invalidCursor);
+		assert.equal(calls.runQuery, before);
+	}
+});
+
+test('Datastore in-process cursors break logical id ties independently of SDK order', async () => {
+	const parent = 'portable_cursor_parent';
+	const child = modelMeta('portable_cursor_child', {
+		datastore: { ancestor: ({ data }) => data ? datastoreKey(parent, (data as { parentId: number }).parentId) : undefined }
+	});
+	for (const plan of [candidate(), scan()]) {
+		const stored: Stored[] = [10, 11, 12].map((parentId) => ({
+			kind: child.name, parent: [parent, parentId], data: { id: 1, group: 'a', rank: 7, parentId }
+		}));
+		const { client, calls } = fakeDatastore(stored);
+		const store = await createDatastoreStoreAdapter({ client, allowQueryScanFallback: true });
+		const first = await store.query(child, { ...plan, limit: 1 });
+		assert.ok(first.cursor);
+		const firstParent = first.list[0].parentId;
+		stored.reverse();
+		const rest = await store.query(child, { ...plan, cursor: first.cursor });
+		assert.deepEqual([firstParent, ...rest.list.map((row) => row.parentId)].sort(), [10, 11, 12]);
+
+		// Deleting the boundary row does not move the continuation within its tie.
+		stored.splice(stored.findIndex((row) => row.data.parentId === firstParent), 1);
+		assert.deepEqual((await store.query(child, { ...plan, cursor: first.cursor })).list, rest.list);
+
+		const before = calls.runQuery;
+		const envelope = decodeEnvelope(first.cursor);
+		const cursor = encodeEnvelope({ ...envelope, ancestor: 'x'.repeat(43) });
+		await assert.rejects(store.query(child, { ...plan, cursor }), invalidCursor);
+		const legacy = encodeEnvelope({ ...envelope, ancestor: undefined, seen: 1, v: 1 });
+		await assert.rejects(store.query(child, { ...plan, cursor: legacy }), invalidCursor);
 		assert.equal(calls.runQuery, before);
 	}
 });

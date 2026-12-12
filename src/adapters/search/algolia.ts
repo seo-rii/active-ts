@@ -15,14 +15,15 @@ import { entityIdFromCanonicalKey } from '../../core/query-utils.js';
 import { snapshotSearchAdapterModel } from '../../core/adapter-model.js';
 import {
 	assertSafeSearchQuery,
-	markSearchDocumentIdentity,
 	markProjectingSearchAdapter,
+	markSearchDocumentIdentity,
 	normalizeSearchAdapterOptions,
 	normalizeSearchWriteOptions,
 	projectSearchDocument,
 	rejectUnsupportedSearchOption,
 	searchDocumentIdentity,
 	searchFieldsForAdapter,
+	searchHitDocumentIdentity,
 	searchProjectionFieldsForAdapter,
 	searchIndexesForAdapter
 } from '../../core/search-utils.js';
@@ -422,13 +423,24 @@ function stripAlgoliaHit(hit: any, model: ResolvedModelMeta) {
 	}
 	const logicalId = clean[model.idField];
 	assertSafeEntityId(logicalId, `Algolia hit ${model.idField}`);
-	if (!model.datastore?.ancestor && idFromAlgoliaObjectID(objectID, model) !== logicalId) {
+	const document = projectSearchDocument(model, 'algolia', logicalId, clean);
+	if (model.datastore?.ancestor) {
+		// Keep the backend identity for the context's namespace pruning pass.
+		const prefix = `${model.name}:`;
+		if (typeof objectID !== 'string' || !objectID.startsWith(prefix)) {
+			throw new ActiveTsValidationError('Algolia hit objectID does not match its Datastore model.');
+		}
+		return markSearchDocumentIdentity(document, objectID.slice(prefix.length));
+	}
+	if (model.datastoreSearchScope !== undefined) {
+		// The physical id is a digest, even for a scoped root with no ancestor.
+		if (objectID !== `${model.name}:${searchHitDocumentIdentity(document)}`) {
+			throw new ActiveTsValidationError('Algolia hit objectID does not match its Datastore document identity.');
+		}
+	} else if (idFromAlgoliaObjectID(objectID, model) !== logicalId) {
 		throw new ActiveTsValidationError('Algolia hit objectID does not match its logical model id.');
 	}
-	return markSearchDocumentIdentity(
-		projectSearchDocument(model, 'algolia', logicalId, clean),
-		documentIdentityFromAlgoliaObjectID(objectID, model)
-	);
+	return document;
 }
 
 function algoliaHits(response: unknown): any[] {
@@ -508,9 +520,10 @@ function idFromAlgoliaObjectID(objectID: unknown, model: ResolvedModelMeta) {
 	if (typeof objectID !== 'string') {
 		throw new ActiveTsValidationError(`Algolia hit missing string objectID for "${model.idField}" fallback.`);
 	}
-	if (model.datastore?.ancestor) {
+	if (model.datastore?.ancestor || model.datastoreSearchScope !== undefined) {
+		const kind = model.datastore?.ancestor ? 'ancestor' : 'root';
 		throw new ActiveTsValidationError(
-			`Algolia hit for Datastore ancestor model "${model.name}" must include "${model.idField}".`
+			`Algolia hit for Datastore ${kind} model "${model.name}" must include "${model.idField}".`
 		);
 	}
 	const prefix = `${model.name}:`;
@@ -518,10 +531,4 @@ function idFromAlgoliaObjectID(objectID: unknown, model: ResolvedModelMeta) {
 		throw new ActiveTsValidationError(`Algolia objectID "${objectID}" does not match model "${model.name}".`);
 	}
 	return entityIdFromCanonicalKey(objectID.slice(prefix.length), `Algolia objectID "${objectID}"`);
-}
-
-function documentIdentityFromAlgoliaObjectID(objectID: unknown, model: ResolvedModelMeta) {
-	if (typeof objectID !== 'string') return undefined;
-	const prefix = `${model.name}:`;
-	return objectID.startsWith(prefix) ? objectID.slice(prefix.length) : undefined;
 }

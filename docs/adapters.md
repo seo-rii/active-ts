@@ -562,9 +562,13 @@ and query scan fallback described under
 cursor can mark a page boundary there, because the rows are filtered and
 reordered after they are read. The cursor instead holds the sort values and id
 of the last row of the page, in a separate versioned envelope, and the next
-call continues after that position in the plan's order (its sort plus the id
-tie-breaker). Rows that tie on every sort field and the id, which only happens
-when one id exists under several ancestors, are neither repeated nor skipped.
+call continues after that position in the plan's order. The logical id breaks
+ties on the requested sort fields. For ancestor queries and models that declare
+an ancestor, a digest of the ancestor key breaks any remaining ties. This keeps
+rows with the same id under different parents distinct even if the SDK changes
+their order between reads. Restart these queries from the first page when
+upgrading from a count-based v1 keyset cursor. Other keyset cursors and SDK
+continuation cursors keep their existing formats.
 
 - Cost: every page reads all candidate entities again, or the whole kind for
   scan fallback, then filters and sorts them before it returns `limit` rows.
@@ -574,9 +578,7 @@ when one id exists under several ancestors, are neither repeated nor skipped.
   created, deleted or re-sorted between two pages can be missing from the
   pages or, when its sort value moved past the position, appear twice. Rows
   that did not change are neither repeated nor skipped, because the position
-  is a sort key and not a row count. The one exception is a set of rows that
-  tie on every sort field and the id: they are told apart by how many were
-  returned, so deleting an already returned one skips another of that set.
+  includes the full tie-breaker, even if the previous boundary row was deleted.
   Pass the same `readAt()` value on every page to page one snapshot; a cursor
   issued at one read time is rejected at another.
 - Binding: the fingerprint covers what the native one does, plus the path
@@ -1329,8 +1331,11 @@ Built-in search adapters keep the projected document's id field as the logical
 model id. Algolia, Elasticsearch, and OpenSearch require each ordinary hit's
 canonical backend `objectID`/`_id` to agree with that logical id, including its
 string/number type. Missing, malformed, or conflicting identities reject the
-response. For ancestor-backed Datastore search sync, the separate bounded
-backend document key follows the Datastore identity rules.
+response. For Datastore ancestor models and root models with a physical
+Datastore search scope, the backend key contains a digest. The hit must
+include its logical id. For scoped roots the adapter verifies the digest
+against that id and the store scope. For ancestor models it retains the
+backend key so the context can filter hits from other namespaces.
 
 Algolia continuation cursors are opaque, versioned tokens bound to the physical
 index, logical ID field, query text, native filters, projection, and requested

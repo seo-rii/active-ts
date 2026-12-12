@@ -3325,17 +3325,20 @@ function createDatastoreAdapter(
 			// an incoming cursor is checked here, before any backend read.
 			const portablePaging = (path: DatastorePortableCursorPath) => {
 				const sort = sortWithStableId(plan, model.idField);
+				const ancestorOrder = model.datastore?.ancestor || ancestor
+					? datastorePortableAncestorOrder(model, kind, queryNamespace)
+					: undefined;
 				const query = (position: DatastorePortableCursorPosition) => datastoreContinuationQueryFingerprint(
 					model,
 					{ where: plan.where, sort, select: plan.select },
 					{ ...cursorPhysical, keyOnlyProjection: false },
-					{ path, values: position.values, seen: position.seen }
+					{ path, ...position }
 				);
+				const after = plan.cursor === undefined
+					? undefined
+					: decodeDatastorePortableCursor(plan.cursor, sort.length, ancestorOrder !== undefined, query);
 				return {
-					sort,
-					after: plan.cursor === undefined
-						? undefined
-						: decodeDatastorePortableCursor(plan.cursor, sort.length, query),
+					page: (rows: any[]) => pageDatastorePortableRows(rows, sort, plan, after, ancestorOrder),
 					// Transaction handles do not advertise cursors.
 					cursorFor: (position: DatastorePortableCursorPosition | undefined) =>
 						scopedTransaction || position === undefined
@@ -3354,8 +3357,7 @@ function createDatastoreAdapter(
 					sdkReadOptions
 				);
 				const filteredRows = filterRows(scanResult.rows, stripFieldCodecQueryOperandMarker(plan), model.idField);
-				const sortedRows = stableSortedCopy(filteredRows, (left, right) => compareRowsBySort(left, right, paging.sort));
-				const page = pageDatastorePortableRows(sortedRows, paging.sort, plan, paging.after);
+				const page = paging.page(filteredRows);
 				const rows: any[] = [];
 				for (let index = 0; index < page.rows.length; index++) {
 					rows[index] = pickDatastoreResultFields(
@@ -3503,8 +3505,7 @@ function createDatastoreAdapter(
 						);
 						pageIndex++;
 					}
-					const sortedRows = stableSortedCopy(candidateRows, (left, right) => compareRowsBySort(left, right, paging.sort));
-					const page = pageDatastorePortableRows(sortedRows, paging.sort, plan, paging.after);
+					const page = paging.page(candidateRows);
 					const rows: any[] = [];
 					for (let index = 0; index < page.rows.length; index++) {
 						rows[index] = pickDatastoreResultFields(
@@ -5325,8 +5326,8 @@ function datastoreQueryHasMore(info: unknown) {
 
 type DatastorePortableCursorPath = 'candidate' | 'scan';
 
-/** Sort key of the last row a page returned, and how many rows share that key up to it. */
-type DatastorePortableCursorPosition = { values: unknown[]; seen: number };
+/** Root models retain the v1 wire format. An ancestor model needs a physical tie-breaker. */
+type DatastorePortableCursorPosition = { values: unknown[] } & ({ seen: number } | { ancestor: string });
 
 function datastoreContinuationQueryFingerprint(
 	model: ResolvedModelMeta,
@@ -5547,25 +5548,50 @@ function decodeDatastoreContinuationCursor(cursor: string, expectedQuery: string
 	}
 }
 
-/**
- * Page rows that are already in the in-process order. `after` names the last
- * row of the previous page by its sort key; `seen` counts the rows with that
- * exact key up to and including it, so rows that tie on every sort field and
- * the id (one id under several ancestors) are neither repeated nor skipped.
- */
+// The SDK does not promise the same input order on each candidate scan.
+// Digest the normalized ancestor once per tied row so cursors stay bounded
+// and do not need to carry the raw key path. The logical id is already in sort.
+function datastorePortableAncestorOrder(model: ResolvedModelMeta, kind: string, namespace: string | undefined) {
+	const cache = new WeakMap<object, string>();
+	return (row: object): string => {
+		const cached = WEAKMAP_GET.call(cache, row);
+		if (typeof cached === 'string') return cached;
+		const id = valueFor(row, model.idField) as EntityId;
+		const key = datastoreEntityKey(row, ACTIVE_TS_ENTITY_KEY);
+		const context = 'Datastore continuation cursor entity key';
+		const ancestor = key === undefined
+			? datastorePayloadResolvedAncestor(model, id, row, context)
+			: datastoreAncestorFromEntityKey(key, kind, id, context);
+		const identity = ancestor === undefined ? '' : datastoreKeyIdentity(datastoreKeyWithNamespace(ancestor, namespace, context));
+		const digest = createHash('sha256').update(identity).digest('base64url');
+		WEAKMAP_SET.call(cache, row, digest);
+		return digest;
+	};
+}
+
 function pageDatastorePortableRows(
-	sortedRows: any[],
+	input: any[],
 	sort: CursorSort[],
 	plan: Pick<QueryPlan, 'offset' | 'limit'>,
-	after: DatastorePortableCursorPosition | undefined
+	after: DatastorePortableCursorPosition | undefined,
+	ancestorOrder: ((row: object) => string) | undefined
 ): { rows: any[]; more: boolean; position?: DatastorePortableCursorPosition } {
+	const sortedRows = stableSortedCopy(input, (left, right) => {
+		const order = compareRowsBySort(left, right, sort);
+		if (order !== 0 || !ancestorOrder) return order;
+		const a = ancestorOrder(left);
+		const b = ancestorOrder(right);
+		return a === b ? 0 : a < b ? -1 : 1;
+	});
 	let start = 0;
 	if (after !== undefined) {
 		const cursor = { v: 1 as const, kind: 'keyset' as const, sort, values: after.values };
 		let seen = 0;
 		for (; start < sortedRows.length; start++) {
 			const order = compareRowToCursor(sortedRows[start], cursor);
-			if (order > 0 || (order === 0 && ++seen > after.seen)) break;
+			if (order > 0) break;
+			if (order < 0) continue;
+			if ('ancestor' in after ? ancestorOrder!(sortedRows[start]) > after.ancestor : ++seen > after.seen) break;
 		}
 	}
 	if (plan.offset !== undefined) start += assertSafeOffset(plan.offset, 'Datastore offset') as number;
@@ -5590,6 +5616,7 @@ function pageDatastorePortableRows(
 		if (error instanceof ActiveTsConfigurationError) return { rows, more: true };
 		throw error;
 	}
+	if (ancestorOrder) return { rows, more: true, position: { values, ancestor: ancestorOrder(last) } };
 	let seen = 1;
 	for (let index = end - 2; index >= 0 && compareRowsBySort(sortedRows[index], last, sort) === 0; index--) seen++;
 	return { rows, more: true, position: { values, seen } };
@@ -5600,11 +5627,15 @@ function encodeDatastorePortableCursor(position: DatastorePortableCursorPosition
 	for (let index = 0; index < position.values.length; index++) values[index] = position.values[index];
 	Object.setPrototypeOf(values, null);
 	const payload = Object.create(null);
-	defineDataProperty(payload, 'v', 1, { enumerable: true, configurable: true, writable: true });
+	defineDataProperty(payload, 'v', 'ancestor' in position ? 2 : 1, { enumerable: true, configurable: true, writable: true });
 	defineDataProperty(payload, 'kind', 'datastore-keyset', { enumerable: true, configurable: true, writable: true });
 	defineDataProperty(payload, 'query', query, { enumerable: true, configurable: true, writable: true });
 	defineDataProperty(payload, 'values', values, { enumerable: true, configurable: true, writable: true });
-	defineDataProperty(payload, 'seen', position.seen, { enumerable: true, configurable: true, writable: true });
+	if ('ancestor' in position) {
+		defineDataProperty(payload, 'ancestor', position.ancestor, { enumerable: true, configurable: true, writable: true });
+	} else {
+		defineDataProperty(payload, 'seen', position.seen, { enumerable: true, configurable: true, writable: true });
+	}
 	const encoded = Buffer.from(JSON_STRINGIFY(payload), 'utf8').toString('base64url');
 	// A sort key too long for a cursor leaves the page with `more` alone.
 	return encoded.length > MAX_SAFE_CURSOR_LENGTH ? undefined : encoded;
@@ -5613,6 +5644,7 @@ function encodeDatastorePortableCursor(position: DatastorePortableCursorPosition
 function decodeDatastorePortableCursor(
 	cursor: string,
 	sortLength: number,
+	scoped: boolean,
 	expectedQuery: (position: DatastorePortableCursorPosition) => string
 ): DatastorePortableCursorPosition {
 	const invalid = () => new ActiveTsConfigurationError('Invalid Datastore continuation cursor.');
@@ -5631,7 +5663,7 @@ function decodeDatastorePortableCursor(
 		const property = properties[index];
 		if (
 			property !== 'v' && property !== 'kind' && property !== 'query' &&
-			property !== 'values' && property !== 'seen'
+			property !== 'values' && property !== (scoped ? 'ancestor' : 'seen')
 		) throw invalid();
 	}
 	const record = decoded as Record<string, unknown>;
@@ -5639,18 +5671,17 @@ function decodeDatastorePortableCursor(
 	let kind: unknown;
 	let query: unknown;
 	let rawValues: unknown;
-	let seen: unknown;
+	let tie: unknown;
 	try {
 		version = ownOptionValue(record, 'v');
 		kind = ownOptionValue(record, 'kind');
 		query = ownOptionValue(record, 'query');
 		rawValues = ownOptionValue(record, 'values');
-		seen = ownOptionValue(record, 'seen');
+		tie = ownOptionValue(record, scoped ? 'ancestor' : 'seen');
 	} catch {
 		throw invalid();
 	}
-	if (version !== 1 || kind !== 'datastore-keyset') throw invalid();
-	if (typeof seen !== 'number' || !Number.isSafeInteger(seen) || seen < 1) throw invalid();
+	if (version !== (scoped ? 2 : 1) || kind !== 'datastore-keyset') throw invalid();
 	if (!Array.isArray(rawValues) || rawValues.length !== sortLength) throw invalid();
 	const values: unknown[] = [];
 	for (let index = 0; index < sortLength; index++) {
@@ -5663,7 +5694,14 @@ function decodeDatastorePortableCursor(
 		) throw invalid();
 		values[index] = value;
 	}
-	const position = { values, seen };
+	let position: DatastorePortableCursorPosition;
+	if (scoped) {
+		if (typeof tie !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(tie)) throw invalid();
+		position = { values, ancestor: tie };
+	} else {
+		if (typeof tie !== 'number' || !Number.isSafeInteger(tie) || tie < 1) throw invalid();
+		position = { values, seen: tie };
+	}
 	if (query !== expectedQuery(position)) throw invalid();
 	return position;
 }
