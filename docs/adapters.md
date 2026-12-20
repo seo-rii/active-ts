@@ -379,6 +379,9 @@ const decimal = datastoreInt64IdValue(accountId);
 ```
 
 Do not construct or persist the reserved wrapper representation manually.
+The adapter rejects the reserved int64 wrapper in a physical string key
+name, including ancestor names and ID repair manifests. Use the SDK's numeric
+key field for these IDs. Ordinary decimal string names remain distinct.
 `datastoreInt64Id()` accepts only canonical, nonzero signed int64 decimals that
 cannot be represented safely as a number, and native key construction requires
 the SDK client's `int()` helper. Payload IDs must use the same ID representation

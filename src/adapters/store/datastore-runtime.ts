@@ -66,6 +66,7 @@ import {
 } from '../../core/store-options.js';
 import {
 	assertNativeDatastoreEntityId,
+	assertNativeDatastoreStringKeyName,
 	datastoreAncestorFromEntityKey,
 	datastoreEntityIdFromNativeNumeric,
 	datastoreEntityKeyNamespace,
@@ -675,12 +676,11 @@ function keyId(entity: any, keySymbol: symbol, keyEncoding: DatastoreKeyEncoding
 		throw new ActiveTsValidationError('Datastore entity key cannot contain both name and id.');
 	}
 	if (name !== undefined) {
+		if (keyEncoding === 'native') {
+			return assertNativeDatastoreStringKeyName(name, 'Datastore entity key name');
+		}
 		if (typeof name !== 'string') {
 			throw new ActiveTsValidationError('Datastore entity key name must be a string.');
-		}
-		if (keyEncoding === 'native') {
-			assertSafeEntityId(name, 'Datastore entity key name');
-			return name;
 		}
 		return entityIdFromCanonicalKey(name, 'Datastore entity key name');
 	}
@@ -4767,7 +4767,7 @@ function datastoreIdInventoryKey(
 				throw new ActiveTsValidationError(`${partContext}.name must be a non-empty string without null bytes.`);
 			}
 			try {
-				assertNativeDatastoreEntityId(rawName, `${partContext}.name`);
+				assertNativeDatastoreStringKeyName(rawName, `${partContext}.name`);
 			} catch (error) {
 				activeTsCompatible = false;
 				unsupportedReason ??= safeErrorMessage(error);

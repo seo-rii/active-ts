@@ -16,6 +16,7 @@ import {
 	datastoreInt64Id as datastoreSubpathInt64Id
 } from '../src/adapters/store/datastore.js';
 import { entityIdFromKey, entityIdKey } from '../src/core/query-utils.js';
+import { datastoreAncestorFromEntityKey } from '../src/core/datastore-key.js';
 import { assertSafeEntityId } from '../src/core/safe-keys.js';
 import { normalizeStoreQueryPlan } from '../src/core/store-options.js';
 
@@ -218,4 +219,121 @@ test('Datastore int64 ids preserve native keys, payloads, ancestors, cursors, an
 	assert.equal(intCalls.includes(datastoreInt64IdValue(leafId)), true);
 	assert.equal(intCalls.includes(datastoreInt64IdValue(parentId)), true);
 	assert.equal(keyPaths.some((path) => path.length === 4), true);
+});
+
+test('Datastore native string keys cannot impersonate reserved int64 ids', async () => {
+	const keySymbol = Symbol('datastore-int64-impersonation-key');
+	const leafId = datastoreInt64Id('9223372036854775807');
+	const parentId = datastoreInt64Id('-9223372036854775808');
+	const parent = datastoreKey('datastore_int64_parent', parentId);
+
+	assert.throws(
+		() => datastoreAncestorFromEntityKey(
+			{ kind: rootMeta.name, name: leafId },
+			rootMeta.name,
+			leafId,
+			'Datastore entity key',
+			'native'
+		),
+		/cannot use the reserved Datastore int64 id encoding for a string key/
+	);
+	assert.throws(
+		() => datastoreAncestorFromEntityKey(
+			{
+				kind: childMeta.name,
+				id: datastoreInt64IdValue(leafId),
+				parent: { kind: 'datastore_int64_parent', name: parentId }
+			},
+			childMeta.name,
+			leafId,
+			'Datastore entity key',
+			'native'
+		),
+		/cannot use the reserved Datastore int64 id encoding for a string key/
+	);
+	assert.throws(
+		() => datastoreAncestorFromEntityKey(
+			{ path: [rootMeta.name, leafId] },
+			rootMeta.name,
+			leafId,
+			'Datastore entity key',
+			'native'
+		),
+		/cannot use the reserved Datastore int64 id encoding for a string key/
+	);
+	assert.throws(
+		() => datastoreAncestorFromEntityKey(
+			{ path: ['datastore_int64_parent', parentId, childMeta.name, 7] },
+			childMeta.name,
+			7,
+			'Datastore entity key',
+			'native'
+		),
+		/cannot use the reserved Datastore int64 id encoding for a string key/
+	);
+
+	let getResponse: unknown;
+	let queryResponse: unknown[] = [];
+	const client = {
+		KEY: keySymbol,
+		int(value: string) {
+			return Object.freeze({ value });
+		},
+		key(input: { path: unknown[]; namespace?: string }) {
+			return sdkKey(input);
+		},
+		async get() {
+			return [getResponse];
+		},
+		async delete() {},
+		async update() {},
+		createQuery() {
+			return {
+				filter() { return this; },
+				limit() { return this; }
+			};
+		},
+		async runQuery() {
+			return [queryResponse, { moreResults: 'NO_MORE_RESULTS' }];
+		}
+	};
+	const store = await createDatastoreStoreAdapter({ client, keyEncoding: 'native', keySymbol });
+
+	getResponse = keyed({ id: leafId, value: 'spoofed-leaf' }, keySymbol, {
+		kind: rootMeta.name,
+		name: leafId
+	});
+	await assert.rejects(
+		() => store.get(rootMeta, leafId),
+		/cannot use the reserved Datastore int64 id encoding for a string key/
+	);
+
+	getResponse = keyed({ id: leafId, value: 'spoofed-name-only' }, keySymbol, {
+		name: leafId
+	} as unknown as SdkKey);
+	await assert.rejects(
+		() => store.get(rootMeta, leafId),
+		/cannot use the reserved Datastore int64 id encoding for a string key/
+	);
+
+	getResponse = keyed({ id: leafId, parentId, value: 'spoofed-parent' }, keySymbol, {
+		kind: childMeta.name,
+		id: datastoreInt64IdValue(leafId),
+		parent: { kind: 'datastore_int64_parent', name: parentId }
+	});
+	await assert.rejects(
+		() => store.get(childMeta, leafId, { meta: { datastoreAncestor: parent } }),
+		/cannot use the reserved Datastore int64 id encoding for a string key/
+	);
+
+	queryResponse = [
+		keyed({ id: leafId, value: 'spoofed-query' }, keySymbol, {
+			kind: rootMeta.name,
+			name: leafId
+		})
+	];
+	await assert.rejects(
+		() => store.query(rootMeta, { where: [], or: [], sort: [], include: [] }),
+		/cannot use the reserved Datastore int64 id encoding for a string key/
+	);
 });

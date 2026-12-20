@@ -31,6 +31,7 @@ import {
 } from '../../core/collection-intrinsics.js';
 import {
 	assertNativeDatastoreEntityId,
+	assertNativeDatastoreStringKeyName,
 	datastoreEntityIdFromNativeNumeric,
 	datastoreKeyIdentity,
 	normalizeDatastoreKey
@@ -622,7 +623,7 @@ function normalizeInventoryKey(
 		if (storage === 'id') {
 			datastoreEntityIdFromNativeNumeric(rawPartValue, `${partContext}.value`);
 		} else {
-			assertNativeDatastoreEntityId(rawPartValue, `${partContext}.value`);
+			assertNativeDatastoreStringKeyName(rawPartValue, `${partContext}.value`);
 		}
 		path[index] = Object.freeze({ kind, storage, value: rawPartValue });
 	}
