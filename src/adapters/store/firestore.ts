@@ -920,7 +920,8 @@ export async function createFirestoreStoreAdapter(options: FirestoreStoreOptions
 				const transaction = normalizeFirestoreTransaction(rawTransaction);
 				const buffered = new Map<string, FirestoreTransactionMutation>();
 				const bufferedMutationTails = new Map<string, Promise<void>>();
-				const pointReads = new Map<string, { data: Record<string, any> | null }>();
+				type PointRead = { idField: string; data: Record<string, any> } | { data: null };
+				const pointReads = new Map<string, PointRead>();
 				let dirty = false;
 				const mutationKey = (model: ResolvedModelMeta, id: EntityId) => `${model.name}:${entityIdKey(id)}`;
 				const serializeBufferedMutation = async (
@@ -970,13 +971,11 @@ export async function createFirestoreStoreAdapter(options: FirestoreStoreOptions
 					);
 				};
 				const cachedPointRead = (model: ResolvedModelMeta, id: EntityId) => {
-					const snapshot = MAP_GET.call(pointReads, mutationKey(model, id)) as
-						| { data: Record<string, any> | null }
-						| undefined;
+					const snapshot = MAP_GET.call(pointReads, mutationKey(model, id)) as PointRead | undefined;
 					if (snapshot === undefined) return undefined;
-					return snapshot.data === null
-						? null
-						: cloneSafeDataObject(snapshot.data, `${model.name} Firestore transaction cached row`);
+					if (snapshot.data === null) return null;
+					if (snapshot.idField !== model.idField) return undefined;
+					return cloneSafeDataObject(snapshot.data, `${model.name} Firestore transaction cached row`);
 				};
 				const readDocument = async (model: ResolvedModelMeta, id: EntityId, context: string) => {
 					const ref = doc(client, model, id);
@@ -992,6 +991,7 @@ export async function createFirestoreStoreAdapter(options: FirestoreStoreOptions
 					const data = firestoreDocumentData(snap, `${context} document snapshot`);
 					assertStoreDataMatchesId(model, id, data, `${context} document data`);
 					MAP_SET.call(pointReads, mutationKey(model, id), {
+						idField: model.idField,
 						data: cloneSafeDataObject(data, `${context} cached document data`)
 					});
 					return data;
@@ -1069,7 +1069,22 @@ export async function createFirestoreStoreAdapter(options: FirestoreStoreOptions
 							await transaction.get(query),
 							'Firestore transaction query snapshot'
 						);
-						return firestoreQueryResult(model, plan, snap, 'Firestore transaction query snapshot');
+						const result = firestoreQueryResult(model, plan, snap, 'Firestore transaction query snapshot');
+						// A projection cannot satisfy a later full document read or write precondition.
+						if (!plan.select?.length) {
+							for (let index = 0; index < result.list.length; index++) {
+								const row = result.list[index];
+								const rowId = assertStoreDataHasModelId(model, row, 'Firestore transaction query row');
+								const key = mutationKey(model, rowId);
+								if (MAP_GET.call(pointReads, key) === undefined) {
+									MAP_SET.call(pointReads, key, {
+										idField: model.idField,
+										data: cloneSafeDataObject(row, 'Firestore transaction query cached document data')
+									});
+								}
+							}
+						}
+						return result;
 					},
 					create: async (model, id, data, options = {}) => {
 						model = snapshotFirestoreModel(model, 'Firestore transaction model metadata');

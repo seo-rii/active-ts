@@ -18092,3 +18092,148 @@ test('Datastore ancestor validation decodes and round-trips parent-path codecs o
 	assert.equal(secretEncodeCalls, 0);
 	assert.equal(secretDecodeCalls, 0);
 });
+
+test('Firestore transaction query caches full documents for subsequent multi-row updates without caching projections', async () => {
+	const calls: string[] = [];
+	const stored = new Map<string, Record<string, unknown>>([
+		['number:1', { id: 1, handle: 'one', score: 10 }],
+		['number:2', { id: 2, handle: 'two', score: 20 }],
+		['number:3', { id: 3, handle: 'three', score: 30 }]
+	]);
+	const createAdapter = () =>
+		createFirestoreStoreAdapter({
+			client: {
+				collection: (name: string) => {
+					const query: any = {
+						kind: 'query',
+						name,
+						selected: undefined as string[] | undefined,
+						doc: (id: string) => ({ kind: 'document', name, id }),
+						where() { return query; },
+						orderBy() { return query; },
+						limit() { return query; },
+						select(...fields: string[]) {
+							query.selected = fields;
+							return query;
+						}
+					};
+					return query;
+				},
+				getAll: async () => [],
+				runTransaction: async (callback: (transaction: unknown) => Promise<unknown>) =>
+					callback({
+						get: async (target: { kind: string; id?: string; selected?: string[] }) => {
+							if (target.kind === 'document') {
+								calls.push(`tx.get:doc:${target.id}`);
+								const data = stored.get(target.id!);
+								return { exists: data !== undefined, id: target.id, data: () => data };
+							}
+							calls.push(target.selected ? `tx.get:query:select:${target.selected.join(',')}` : 'tx.get:query');
+							const docs = Array.from(stored.entries()).map(([id, data]) => {
+								const projected = target.selected
+									? Object.fromEntries(target.selected.map((field) => [field, data[field]]))
+									: { ...data };
+								return { id, data: () => projected };
+							});
+							return { docs, size: docs.length };
+						},
+						create: async (ref: { id: string }, data: Record<string, unknown>) => {
+							calls.push(`tx.create:${ref.id}`);
+							stored.set(ref.id, data);
+						},
+						set: async (ref: { id: string }, data: Record<string, unknown>) => {
+							calls.push(`tx.set:${ref.id}`);
+							stored.set(ref.id, data);
+						},
+						delete: async (ref: { id: string }) => {
+							calls.push(`tx.delete:${ref.id}`);
+							stored.delete(ref.id);
+						}
+					})
+			}
+		});
+
+	const adapter = await createAdapter();
+
+	// Full query caches all returned rows so multi-row updates succeed without extra reads or read-after-write errors.
+	await adapter.transaction!(async (tx) => {
+		const { list } = await tx.query(meta, { where: [], or: [], sort: [], include: [] });
+		assert.equal(list.length, 3);
+		// Mutating caller-owned query output must not corrupt the cached pointRead snapshot.
+		const originalFirstHandle = list[0].handle;
+		list[0].handle = 'caller-mutated';
+		const cachedFirst = await tx.get(meta, 1);
+		assert.equal(cachedFirst?.handle, originalFirstHandle);
+		list[0].handle = originalFirstHandle;
+
+		await tx.update(meta, 1, { ...list[0], handle: 'one-updated' });
+		// The remaining documents must already be available, even through getMany.
+		assert.deepEqual(await tx.getMany(meta, [2, 3]), [list[1], list[2]]);
+		await assert.rejects(
+			() => tx.get({ ...meta, idField: 'otherId' }, 2),
+			/cannot read unbuffered documents after writes/
+		);
+		for (const row of list.slice(1)) {
+			await tx.update(meta, row.id, { ...row, handle: `${row.handle}-updated` });
+		}
+		await assert.rejects(
+			() => tx.update(meta, 999, { id: 999, handle: 'unqueried' }),
+			/cannot read unbuffered documents after writes/
+		);
+	});
+	assert.deepEqual(calls, [
+		'tx.get:query',
+		'tx.set:number:1',
+		'tx.set:number:2',
+		'tx.set:number:3'
+	]);
+	assert.equal(stored.get('number:1')?.handle, 'one-updated');
+	assert.equal(stored.get('number:2')?.handle, 'two-updated');
+	assert.equal(stored.get('number:3')?.handle, 'three-updated');
+
+	// Projected queries must NOT cache partial documents into pointReads.
+	calls.length = 0;
+	await adapter.transaction!(async (tx) => {
+		const { list } = await tx.query(meta, {
+			where: [],
+			or: [],
+			sort: [],
+			include: [],
+			select: ['handle']
+		});
+		assert.equal(list.length, 3);
+		await tx.update(meta, list[0].id, { id: list[0].id, handle: 'projected-1' });
+		await assert.rejects(
+			() => tx.get(meta, list[1].id),
+			/cannot read unbuffered documents after writes/
+		);
+		await assert.rejects(
+			() => tx.update(meta, list[1].id, { id: list[1].id, handle: 'projected-2' }),
+			/cannot read unbuffered documents after writes/
+		);
+	});
+	assert.deepEqual(calls, [
+		'tx.get:query:select:id,handle',
+		'tx.get:doc:number:1',
+		'tx.set:number:1'
+	]);
+
+	// High-level context transaction query + multi-row update works cleanly.
+	calls.length = 0;
+	const context = createActiveTs({ stores: { default: adapter } });
+	await context.transaction(async (tx) => {
+		const TxRecord = DatastoreTransactionRecord.use(tx) as unknown as typeof DatastoreTransactionRecord;
+		const { list } = await TxRecord.query().load();
+		assert.equal(list.length, 3);
+		for (const row of list) {
+			await TxRecord.update(row.data.id, { handle: `${row.data.handle}-ctx` });
+		}
+	});
+	assert.deepEqual(calls, [
+		'tx.get:query',
+		'tx.set:number:1',
+		'tx.set:number:2',
+		'tx.set:number:3'
+	]);
+	assert.equal(stored.get('number:2')?.handle, 'two-updated-ctx');
+});
