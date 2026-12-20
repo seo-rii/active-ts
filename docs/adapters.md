@@ -1151,9 +1151,12 @@ null rows. Missing fields still match neither filter.
 Firestore adapters expose active-ts transaction support through
 `client.runTransaction()`. Transaction-scoped `get`, `getMany`, `query`,
 `create`, `update`, and `delete` calls run through the SDK transaction object.
-Firestore requires transaction reads before writes, so active-ts returns
-buffered rows for ids written in the same transaction and rejects unbuffered
-reads after a write with a clear configuration error. Firestore transaction
+Firestore requires SDK reads before writes. Query full documents before the
+first write to update several results in one transaction. Within each attempt,
+active-ts reuses complete documents from point reads and queries, and returns
+buffered writes first. A query with a field projection cannot populate this
+cache. An operation that still needs an SDK read after a write raises a
+configuration error. Firestore transaction
 queries do not support native function payloads, portable isolation levels, or
 timeouts. Firestore SDK transactions do not expose portable savepoints, so
 `join: 'savepoint'` fails before running the nested callback. Transaction
