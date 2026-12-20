@@ -11,6 +11,7 @@ import {
 import {
 	applyDatastoreIdRepairManifest,
 	createDatastoreIdRepairManifest,
+	datastoreInt64Id,
 	type DatastoreIdInventoryIssue,
 	type DatastoreIdInventoryReport,
 	type DatastoreIdRepairManifest
@@ -743,5 +744,80 @@ test('Datastore ID repair reports partial commits and rejects stale or unconfirm
 			confirm: manifest.digest
 		}),
 		(error: unknown) => error instanceof ActiveTsConfigurationError && /confirmation does not match/.test(error.message)
+	);
+});
+
+test('Datastore ID repair rejects reserved int64 encodings inside string key name segments', async () => {
+	const int64Id = datastoreInt64Id('9223372036854775807');
+	const spoofedLeafIssue: DatastoreIdInventoryIssue = {
+		inventoryId: INVENTORY_ID,
+		issueIndex: 0,
+		classification: 'type-mismatch',
+		key: {
+			path: [{ kind: 'repair_record', storage: 'name', value: int64Id }],
+			namespace: 'tenant'
+		},
+		payload: { type: 'int64', value: '9223372036854775807' },
+		reason: 'spoofed leaf string key'
+	};
+	assert.throws(
+		() => createDatastoreIdRepairManifest({
+			report: inventoryReport(
+				{ counts: inventoryCounts({ match: 0, 'type-mismatch': 1 }) },
+				[spoofedLeafIssue]
+			),
+			issues: [spoofedLeafIssue],
+			target: REPAIR_TARGET,
+			policy: 'key-wins',
+			excludeFromIndexes: []
+		}),
+		/cannot use the reserved Datastore int64 id encoding for a string key/
+	);
+
+	const spoofedAncestorIssue: DatastoreIdInventoryIssue = {
+		inventoryId: INVENTORY_ID,
+		issueIndex: 0,
+		classification: 'type-mismatch',
+		key: {
+			path: [
+				{ kind: 'repair_parent', storage: 'name', value: int64Id },
+				{ kind: 'repair_record', storage: 'id', value: '17' }
+			],
+			namespace: 'tenant'
+		},
+		payload: { type: 'string', value: '17' },
+		reason: 'spoofed ancestor string key'
+	};
+	assert.throws(
+		() => createDatastoreIdRepairManifest({
+			report: inventoryReport(
+				{ counts: inventoryCounts({ match: 0, 'type-mismatch': 1 }) },
+				[spoofedAncestorIssue]
+			),
+			issues: [spoofedAncestorIssue],
+			target: REPAIR_TARGET,
+			policy: 'key-wins',
+			excludeFromIndexes: []
+		}),
+		/cannot use the reserved Datastore int64 id encoding for a string key/
+	);
+
+	const manifest = keyWinsManifest([numericIssue()]);
+	const tampered = JSON.parse(JSON.stringify(manifest));
+	tampered.operations[0].source.path[0] = {
+		kind: 'repair_parent',
+		storage: 'name',
+		value: int64Id
+	};
+	await assert.rejects(
+		() => applyDatastoreIdRepairManifest({
+			client: {},
+			manifest: tampered,
+			target: REPAIR_TARGET,
+			confirm: manifest.digest
+		}),
+		(error: unknown) =>
+			error instanceof ActiveTsValidationError &&
+			/cannot use the reserved Datastore int64 id encoding for a string key/.test(error.message)
 	);
 });

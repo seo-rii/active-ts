@@ -218,6 +218,19 @@ export function assertNativeDatastoreEntityId(value: EntityId, context: string):
 	return value;
 }
 
+export function assertNativeDatastoreStringKeyName(value: unknown, context: string): string {
+	if (typeof value !== 'string') {
+		throw new ActiveTsValidationError(`${context} must be a string.`);
+	}
+	if (isDatastoreInt64Id(value)) {
+		throw new ActiveTsValidationError(
+			`${context} cannot use the reserved Datastore int64 id encoding for a string key.`
+		);
+	}
+	assertSafeEntityId(value, context);
+	return value;
+}
+
 export function datastoreEntityIdFromNativeNumeric(value: string | number, context: string): EntityId {
 	if (typeof value === 'number') return assertNativeDatastoreEntityId(value, context);
 	if (!/^-?(0|[1-9]\d*)$/.test(value) || value === '-0') {
@@ -266,11 +279,7 @@ export function datastoreAncestorFromEntityKey(
 			}
 			let id: EntityId;
 			if (name !== undefined) {
-				if (typeof name !== 'string') {
-					throw new ActiveTsValidationError(`${partContext}.name must be a string.`);
-				}
-				assertSafeEntityId(name, `${partContext}.name`);
-				id = name;
+				id = assertNativeDatastoreStringKeyName(name, `${partContext}.name`);
 			} else if (typeof rawId === 'number' || typeof rawId === 'string') {
 				id = datastoreEntityIdFromNativeNumeric(rawId, `${partContext}.id`);
 			} else {
@@ -451,7 +460,7 @@ function datastorePathId(value: unknown, context: string, keyEncoding: Datastore
 	}
 	if (typeof value === 'string') {
 		if (keyEncoding === 'native') {
-			assertSafeEntityId(value, context);
+			assertNativeDatastoreStringKeyName(value, context);
 			if (/^-?(0|[1-9]\d*)$/.test(value)) {
 				throw new ActiveTsValidationError(
 					`${context} cannot decode a numeric-looking native Datastore path segment without id/name metadata.`
